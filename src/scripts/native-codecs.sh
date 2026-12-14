@@ -2,6 +2,8 @@
 # Shared inventory and macOS validation helpers. Source this file from build scripts.
 NATIVE_CODEC_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 NATIVE_CODEC_INVENTORY="$NATIVE_CODEC_ROOT/lib/NativeCodecs.props"
+# .NET 11 NativeAOT's macOS linker minimum; codec prebuilts still target 12.0.
+MACOS_PLUGIN_MIN_VERSION=14.0
 
 native_codec_paths() {
   local rid="$1" count i path
@@ -18,7 +20,7 @@ native_codec_paths() {
 }
 
 validate_macos_binary() {
-  local binary="$1" expected_archs="$2" actual_archs versions version count=0
+  local binary="$1" expected_archs="$2" max_minos="${3:-12.0}" actual_archs versions version count=0
   actual_archs=$(lipo -archs "$binary") || return
   if [ "$actual_archs" != "$expected_archs" ]; then
     echo "Unexpected architectures in $binary: $actual_archs (expected $expected_archs)" >&2
@@ -30,8 +32,14 @@ validate_macos_binary() {
     command == "LC_VERSION_MIN_MACOSX" && $1 == "version" { print $2 }') || return
   while IFS= read -r version; do
     [ -n "$version" ] || continue
-    if ! awk -v version="$version" 'BEGIN { split(version, v, "."); exit !(v[1] < 12 || (v[1] == 12 && v[2] == 0 && v[3] + 0 == 0)) }'; then
-      echo "$binary requires macOS $version; expected macOS 12.0 or earlier" >&2
+    if ! awk -v version="$version" -v limit="$max_minos" 'BEGIN {
+      split(version, actual, ".")
+      split(limit, expected, ".")
+      for (i = 1; i <= 3; i++)
+        if (actual[i] + 0 != expected[i] + 0)
+          exit (actual[i] + 0 > expected[i] + 0)
+    }'; then
+      echo "$binary requires macOS $version; expected macOS $max_minos or earlier" >&2
       return 1
     fi
     count=$((count + 1))

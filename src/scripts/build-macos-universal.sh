@@ -19,8 +19,6 @@ PLUGIN_NAME="xObsBeam"
 VERSION=$(grep -o '<VersionPrefix>[^<]*' "$SRC_DIR/xObsBeam.csproj" | sed 's/<VersionPrefix>//')
 
 echo "=== Building $PLUGIN_NAME v$VERSION for macOS Universal ==="
-echo "Setting MACOSX_DEPLOYMENT_TARGET=12.0"
-export MACOSX_DEPLOYMENT_TARGET=12.0
 
 # 1. Build for arm64
 echo ""
@@ -55,7 +53,7 @@ while IFS= read -r relative; do
     -output "$UNIVERSAL_DIR/$filename"
   validate_macos_binary "$UNIVERSAL_DIR/$filename" "x86_64 arm64"
 done <<< "$native_paths"
-validate_macos_binary "$UNIVERSAL_DIR/$PLUGIN_NAME.dylib" "x86_64 arm64"
+validate_macos_binary "$UNIVERSAL_DIR/$PLUGIN_NAME.dylib" "x86_64 arm64" "$MACOS_PLUGIN_MIN_VERSION"
 
 # 4. Create staging directory (browsable plain files, not a .plugin bundle)
 echo ""
@@ -112,8 +110,8 @@ cat > "$STAGING_ROOT/Info.plist" << PLISTEOF
     <string>© 2023-2026 YorVeX, https://github.com/YorVeX. Licensed under MIT.</string>
     <key>CFBundleGetInfoString</key>
     <string>$VERSION, Copyright © 2023-2026 YorVeX</string>
-    <key>MinimumOSVersion</key>
-    <string>12.0</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>$MACOS_PLUGIN_MIN_VERSION</string>
 </dict>
 </plist>
 PLISTEOF

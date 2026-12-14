@@ -15,7 +15,7 @@ Beam (technical project name "xObsBeam") is an OBS plugin to transmit video and 
   - occasionally tested, but not regularly
   - binary build created on Ubuntu 22.04 WSL environment, therefore linked against glibc 2.35
 - macOS
-  - macOS 12.0+ (Universal binary supporting both Apple Silicon and Intel)
+  - macOS 15+ (Universal binary supporting both Apple Silicon and Intel)
   - for JPEG compression: install libjpeg-turbo via Homebrew (`brew install libjpeg-turbo`)
   - all other compression options and raw transmission work without extra dependencies
 
@@ -220,6 +220,14 @@ This plugin uses the following libraries/technologies:
 Compression is simply applied to each frame separately, QOI, QOIR, QOY and JPEG are image codecs and not video codecs anyway and LZ4 and Density not even tailored for images.
 
 ### Building
+
+Install the [.NET 11 SDK](https://dotnet.microsoft.com/download/dotnet/11.0) on
+each build host. The plugin is published as a self-contained NativeAOT shared
+library; OBS users do not need to install .NET separately.
+
+On Windows, run the [WSL setup script](src/scripts/wsl/build-linux-x64-wsl-setup.cmd)
+to install the .NET 11 SDK and native build tools **inside Ubuntu 22.04** for the
+Linux release task. Keep using that distro to preserve the glibc 2.35 baseline.
 
 Refer to the [building instructions for my example plugin](https://github.com/YorVeX/ObsCSharpExample#building), they will also apply here.
 

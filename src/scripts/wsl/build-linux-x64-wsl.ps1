@@ -1,7 +1,6 @@
 $ErrorActionPreference = 'Stop'
 $WSL_DISTRO = "Ubuntu-22.04"
 $BuildFolderFromLinux = "/build-net"
-$BuildFolderFromWindows = "\\wsl.localhost\$WSL_DISTRO\build-net"
 
 # --------------------------------
 
@@ -10,47 +9,36 @@ wsl -d $WSL_DISTRO echo "ok" 2>$null | Out-Null
 if ($LASTEXITCODE -ne 0) {
 	Write-Host "`n$([char]0x1b)[91mError: $WSL_DISTRO is not installed.$([char]0x1b)[0m`n" -ForegroundColor Red
 	Write-Host "Please install it first by running the setup script (build-linux-x64-wsl-setup.cmd).`n"
-	pause
 	exit 1
 }
 
-$scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
-if ((Split-Path -Leaf $scriptDir) -ne "wsl") {
-	Write-Host "Error: You need to run this script from the wsl sub-folder you found this in, aborting."
-	pause
-	exit 1
-}
+$scriptDir = $PSScriptRoot
+$sourcePath = (Resolve-Path "$scriptDir\..\..").Path
+$ProjectName = Split-Path -Leaf $sourcePath
 
-# Get the project name from the parent of the parent of the script folder.
-$projectPath = Resolve-Path "$scriptDir\..\.."
-$ProjectName = Split-Path -Leaf $projectPath
-
-# Prepare the build folder for this project
-wsl -d $WSL_DISTRO mkdir -p "$BuildFolderFromLinux/$ProjectName"
-
-# Make sure the base build folder is empty, purging any previous data
-wsl -d $WSL_DISTRO rm -Rf "$BuildFolderFromLinux/$ProjectName/*"
-
-# Copy all necessary code files into the WSL build folder.
-$sourcePath = Resolve-Path "$scriptDir\..\.."
-robocopy.exe $sourcePath "$BuildFolderFromWindows\$ProjectName" *.cs *.csproj
-robocopy.exe "$sourcePath\ClangSharpAttributes" "$BuildFolderFromWindows\$ProjectName\ClangSharpAttributes" *.cs *.csproj
-
-# Run the build.
-wsl -d $WSL_DISTRO dotnet publish "$BuildFolderFromLinux/$ProjectName" -c Release -o "$BuildFolderFromLinux/$ProjectName/publish" -r linux-x64 /p:NativeLib=Shared /p:SelfContained=true /p:CopyNativeCodecs=false
+# Stage each build separately so old sources, SDK settings, or outputs cannot leak in.
+$buildDir = wsl -d $WSL_DISTRO -- mktemp -d "$BuildFolderFromLinux/xObsBeam.XXXXXXXX"
 if ($LASTEXITCODE -ne 0) {
-	Write-Host "`nBuild failed with exit code $LASTEXITCODE" -ForegroundColor Red
-	pause
-	exit $LASTEXITCODE
+	throw "Could not create the WSL build directory. Run build-linux-x64-wsl-setup.cmd first."
 }
+$windowsBuildDir = "\\wsl.localhost\$WSL_DISTRO" + $buildDir.Replace('/', '\')
 
-# Copy the relevant build files back.
-$publishDir = Join-Path $scriptDir "..\..\publish\linux-x64"
-$publishDir = (Resolve-Path $publishDir -ErrorAction SilentlyContinue).Path
-if (-not $publishDir) {
-	$publishDir = New-Item -ItemType Directory -Force -Path (Join-Path $scriptDir "..\..\publish\linux-x64")
+try {
+	Copy-Item -Path "$sourcePath\*.cs", "$sourcePath\xObsBeam.csproj", "$sourcePath\global.json" -Destination $windowsBuildDir
+	Copy-Item -LiteralPath "$sourcePath\ClangSharpAttributes" -Destination $windowsBuildDir -Recurse
+
+	# dotnet resolves global.json from its working directory, not the project argument.
+	wsl -d $WSL_DISTRO --cd $buildDir -- dotnet publish -c Release -o publish -r linux-x64 /p:NativeLib=Shared /p:SelfContained=true /p:CopyNativeCodecs=false
+	if ($LASTEXITCODE -ne 0) {
+		throw "WSL publish failed with exit code $LASTEXITCODE."
+	}
+
+	$publishDir = Join-Path $sourcePath "publish\linux-x64"
+	New-Item -ItemType Directory -Force -Path $publishDir | Out-Null
+	Copy-Item -Path "$windowsBuildDir\publish\*" -Destination $publishDir -Force
+} finally {
+	wsl -d $WSL_DISTRO -- rm -rf -- $buildDir
 }
-Copy-Item -Path "$BuildFolderFromWindows\$ProjectName\publish\*" -Destination $publishDir -Force
 
 # The relocated WSL build has no lib/ tree. Copy the shared inventory on Windows.
 & "$scriptDir\..\native-codecs.ps1" -RuntimeIdentifier linux-x64 -DestinationPath $publishDir
@@ -68,6 +56,3 @@ Remove-Item -Path "$releaseLocaleDir\*" -Force -Recurse -ErrorAction SilentlyCon
 Copy-Item -Path "$publishDir\*" -Destination $releaseBinDir -Force
 $localeSource = Join-Path $scriptDir "..\..\locale"
 Copy-Item -Path "$localeSource\*" -Destination $releaseLocaleDir -Force
-
-# Final cleanup in WSL
-wsl -d $WSL_DISTRO rm -Rf "$BuildFolderFromLinux/$ProjectName/*"
