@@ -225,6 +225,24 @@ Install the [.NET 11 SDK](https://dotnet.microsoft.com/download/dotnet/11.0) on
 each build host. The plugin is published as a self-contained NativeAOT shared
 library; OBS users do not need to install .NET separately.
 
+Until the official OBS 33 package is available, xObsBeam uses a local build of
+[NetObsBindings from YorVeX's fork](https://github.com/YorVeX/NetObsBindings/commit/83ad03d2e6412106ab6b0bef253e06772f2b282d).
+Run these commands once from the xObsBeam repository root, before building:
+
+```sh
+git clone https://github.com/YorVeX/NetObsBindings.git artifacts/NetObsBindings
+git -C artifacts/NetObsBindings checkout --detach 83ad03d2e6412106ab6b0bef253e06772f2b282d
+dotnet pack artifacts/NetObsBindings/NetObsBindings/NetObsBindings.csproj -c Release -o src/artifacts/nuget -p:PackageVersion=33.0.3-YorVeX -p:RepositoryUrl=https://github.com/YorVeX/NetObsBindings.git
+```
+
+The fork already contains the generated bindings, so there is no need to
+regenerate them. The package stays in the ignored
+`src/artifacts/nuget` folder. Standard builds pick it up via
+[`src/NuGet.Config`](src/NuGet.Config), and the Windows WSL script stages it
+automatically. To switch back to the official package, update the version in
+[`xObsBeam.csproj`](src/xObsBeam.csproj) and remove the temporary NuGet config,
+WSL staging block, and these bootstrap instructions.
+
 On Windows, run the [WSL setup script](src/scripts/wsl/build-linux-x64-wsl-setup.cmd)
 to install the .NET 11 SDK and native build tools **inside Ubuntu 22.04** for the
 Linux release task. Keep using that distro to preserve the glibc 2.35 baseline.
