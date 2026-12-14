@@ -1,0 +1,82 @@
+name: Build xObsBeam (Linux x64)
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-linux-x64:
+    name: Linux x64 (glibc 2.35)
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install NativeAOT prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes clang build-essential zlib1g-dev
+
+      - name: Install .NET 10 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Publish plugin
+        run: |
+          dotnet --info
+          dotnet publish src/xObsBeam.csproj \
+            --configuration Release \
+            --output "$GITHUB_WORKSPACE/artifacts/publish/linux-x64" \
+            --runtime linux-x64 \
+            /p:NativeLib=Shared \
+            /p:SelfContained=true
+
+      - name: Validate and package OBS plugin
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          publish_dir="$GITHUB_WORKSPACE/artifacts/publish/linux-x64"
+          plugin_file="$(find "$publish_dir" -maxdepth 1 -type f -name '*xObsBeam*.so' -print -quit)"
+
+          if [[ -z "$plugin_file" ]]; then
+            echo "xObsBeam shared library was not produced."
+            echo "Publish directory contents:"
+            find "$publish_dir" -maxdepth 2 -type f -print
+            exit 1
+          fi
+
+          test -f "$publish_dir/libQoirLib.so"
+          test -f "$publish_dir/libdensity.so"
+          test -d src/locale
+
+          echo "Plugin: $plugin_file"
+          file "$plugin_file"
+          ldd "$plugin_file"
+
+          release_root="$GITHUB_WORKSPACE/artifacts/release"
+          plugin_root="$release_root/.config/obs-studio/plugins/xObsBeam"
+
+          mkdir -p "$plugin_root/bin/64bit" "$plugin_root/data/locale"
+          cp -a "$publish_dir/." "$plugin_root/bin/64bit/"
+          cp -a src/locale/. "$plugin_root/data/locale/"
+
+          archive="$GITHUB_WORKSPACE/artifacts/xObsBeam-linux-x64-glibc-2.35.tar.xz"
+          tar -cJf "$archive" -C "$release_root" .
+          sha256sum "$archive"
+          ls -lh "$archive"
+
+      - name: Upload Debian/Ubuntu plugin archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: xObsBeam-linux-x64-glibc-2.35
+          path: artifacts/xObsBeam-linux-x64-glibc-2.35.tar.xz
+          if-no-files-found: error
+          retention-days: 14
