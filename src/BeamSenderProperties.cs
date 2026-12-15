@@ -404,7 +404,7 @@ public class BeamSenderProperties
         ObsProperties.obs_property_set_long_description(compressionShowOnlyRecommendedProperty, (sbyte*)propertyCompressionShowOnlyRecommendedText);
         ObsProperties.obs_property_set_modified_callback(compressionShowOnlyRecommendedProperty, &CompressionSettingChangedEventHandler);
         // compression help button
-        var compressionHelpProperty = ObsProperties.obs_properties_add_button(compressionGroup, (sbyte*)propertyCompressionHelpId, (sbyte*)propertyCompressionHelpCaption, null);
+        var compressionHelpProperty = ObsProperties.obs_properties_add_button2(compressionGroup, (sbyte*)propertyCompressionHelpId, (sbyte*)propertyCompressionHelpCaption, null, null);
         ObsProperties.obs_property_set_long_description(compressionHelpProperty, (sbyte*)propertyCompressionHelpText);
         ObsProperties.obs_property_button_set_type(compressionHelpProperty, obs_button_type.OBS_BUTTON_URL);
         ObsProperties.obs_property_button_set_url(compressionHelpProperty, (sbyte*)propertyCompressionHelpUrl);
@@ -428,7 +428,7 @@ public class BeamSenderProperties
           ObsProperties.obs_property_set_enabled(compressionJpegGroupProperty, Convert.ToByte(false));
           var compressionJpegLibraryMissingWarningProperty = ObsProperties.obs_properties_add_text(compressionGroup, (sbyte*)propertyCompressionJpegLibraryMissingWarningId, (sbyte*)propertyCompressionJpegLibraryMissingWarningText, obs_text_type.OBS_TEXT_INFO);
           ObsProperties.obs_property_text_set_info_type(compressionJpegLibraryMissingWarningProperty, obs_text_info_type.OBS_TEXT_INFO_WARNING);
-          var compressionJpegLibraryMissingHelpProperty = ObsProperties.obs_properties_add_button(compressionGroup, (sbyte*)propertyCompressionJpegLibraryMissingHelpId, (sbyte*)propertyCompressionJpegLibraryMissingHelpCaption, null);
+          var compressionJpegLibraryMissingHelpProperty = ObsProperties.obs_properties_add_button2(compressionGroup, (sbyte*)propertyCompressionJpegLibraryMissingHelpId, (sbyte*)propertyCompressionJpegLibraryMissingHelpCaption, null, null);
           ObsProperties.obs_property_set_long_description(compressionJpegLibraryMissingHelpProperty, (sbyte*)propertyCompressionJpegLibraryMissingHelpText);
           ObsProperties.obs_property_button_set_type(compressionJpegLibraryMissingHelpProperty, obs_button_type.OBS_BUTTON_URL);
           ObsProperties.obs_property_button_set_url(compressionJpegLibraryMissingHelpProperty, (sbyte*)propertyCompressionJpegLibraryMissingHelpUrl);
