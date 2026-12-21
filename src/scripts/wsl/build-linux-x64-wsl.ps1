@@ -26,15 +26,6 @@ $windowsBuildDir = "\\wsl.localhost\$WSL_DISTRO" + $buildDir.Replace('/', '\')
 try {
 	Copy-Item -Path "$sourcePath\*.cs", "$sourcePath\xObsBeam.csproj", "$sourcePath\global.json" -Destination $windowsBuildDir
 	Copy-Item -LiteralPath "$sourcePath\ClangSharpAttributes" -Destination $windowsBuildDir -Recurse
-	# Stage the temporary package feed at the same relative path as on Windows.
-	$localFeed = Join-Path $sourcePath "artifacts\nuget"
-	if (-not (Test-Path -LiteralPath $localFeed -PathType Container)) {
-		throw "The local NetObsBindings feed is missing. Follow the Building instructions in the repository README."
-	}
-	Copy-Item -LiteralPath "$sourcePath\NuGet.Config" -Destination $windowsBuildDir
-	$stagedArtifacts = Join-Path $windowsBuildDir "artifacts"
-	New-Item -ItemType Directory -Path $stagedArtifacts | Out-Null
-	Copy-Item -LiteralPath $localFeed -Destination $stagedArtifacts -Recurse
 
 	# dotnet resolves global.json from its working directory, not the project argument.
 	wsl -d $WSL_DISTRO --cd $buildDir -- dotnet publish -c Release -o publish -r linux-x64 /p:NativeLib=Shared /p:SelfContained=true /p:CopyNativeCodecs=false
