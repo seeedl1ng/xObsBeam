@@ -49,18 +49,29 @@ Install the same version of the plugin (different versions are never guaranteed 
 
 Before installing make sure that OBS is not running.
 
-For regular OBS installations see the operating system specific instructions below. For portable mode simply extract the .7z file into the root directory of the portable folder structure.
-
 <details>
 <summary>🟦 Windows</summary>
 
-For automatic installation just run the provided installer, then restart OBS.
+**Regular OBS Studio 33+ installation:** Run the installer (requires administrator permissions), or extract the Windows .7z archive into `%ProgramData%\obs-studio` (normally `C:\ProgramData\obs-studio`). The plugin is shared by all regular OBS installations, regardless of where OBS itself is installed.
 
-For manual installation extract the downloaded .7z file (= copy the contained obs-plugins and data folders) into the OBS Studio installation directory. The default location for this is
+**Portable OBS Studio 33+:** Extract the archive into the root of each portable installation, next to the `bin` folder. Portable OBS ignores the shared ProgramData folder, so don't use the installer for portable copies.
 
-`C:\Program Files\obs-studio`
+The archive already contains the `plugins` folder. Keep the three compression libraries next to the plugin DLL:
 
-This needs admin permissions.
+```text
+plugins\xObsBeam\
+    xObsBeam.dll
+    density.dll
+    QoirLib.dll
+    turbojpeg.dll
+    data\locale\*.ini
+```
+
+<!-- BEGIN OBS_LEGACY_PATHS -->
+**Upgrading from a [legacy location](https://obsproject.com/kb/legacy-plugin-developer-info):** The installer cleans up previous Beam installations in the detected OBS program folder and the old ProgramData layout. For manual or portable upgrades, extract the new archive, then remove the old `xObsBeam.dll` and `xObsBeam.pdb` from `obs-plugins\64bit` and the old `data\obs-plugins\xObsBeam` folder under the OBS root. Only remove old codec files from that shared directory if no other plugin uses them. If you used the old ProgramData layout, remove `plugins\xObsBeam\bin\64bit` but keep `plugins\xObsBeam\data`.
+<!-- END OBS_LEGACY_PATHS -->
+
+To uninstall, use Windows **Installed apps** for an installer-based installation, or delete just the `plugins\xObsBeam` folder for a manual installation.
 
 </details>
 
