@@ -26,6 +26,9 @@
       "label": "publish (win-x64)",
       "command": "dotnet",
       "type": "process",
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
       "args": [
         "publish",
         "-c",

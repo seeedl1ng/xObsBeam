@@ -38,7 +38,7 @@ native_paths=$(native_codec_paths osx-arm64)
 while IFS= read -r relative; do
   validate_macos_binary "$STAGING_ROOT/bin/${relative##*/}" "x86_64 arm64"
 done <<< "$native_paths"
-validate_macos_binary "$STAGING_ROOT/bin/$PLUGIN_NAME" "x86_64 arm64"
+validate_macos_binary "$STAGING_ROOT/bin/$PLUGIN_NAME" "x86_64 arm64" "$MACOS_PLUGIN_MIN_VERSION"
 
 # Create release directory
 mkdir -p "$RELEASE_DIR"

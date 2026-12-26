@@ -1,5 +1,5 @@
 @echo off
-setlocal enabledelayedexpansion
+setlocal
 
 set "WSL_DISTRO=Ubuntu-22.04"
 
@@ -36,17 +36,19 @@ pause >nul
 
 cls
 
-echo Preparing build folder, installing .NET 10 SDK and necessary build depedencies...
+echo Preparing build folder, installing .NET 11 SDK and necessary build dependencies...
 REM All done in one line to prevent multiple sudo password prompts:
 REM make is needed to rebuild the prebuilt native libraries (QoirLib, density) via rebuild-linux-libs.sh
-wsl -d %WSL_DISTRO% sudo add-apt-repository -y ppa:dotnet/backports ^&^& sudo apt-get install -y dotnet-sdk-10.0 clang make libxml2-utils zlib1g-dev ^&^& sudo mkdir -p /build-net ^&^& sudo chown -R $USER:$USER /build-net
+wsl -d %WSL_DISTRO% -- bash -c "sudo add-apt-repository -y ppa:dotnet/backports && sudo apt-get install -y dotnet-sdk-11.0 clang make libxml2-utils zlib1g-dev && sudo mkdir -p /build-net && sudo chown $USER:$USER /build-net"
+set "SETUP_EXIT_CODE=%ERRORLEVEL%"
 
-if %ERRORLEVEL% == 0 (
+if %SETUP_EXIT_CODE% == 0 (
   echo.
   echo All done, other WSL based build scripts can be used now.
 ) else (
   echo.
-  echo Something went wrong, the script ran into error %ERRORLEVEL%
+  echo Something went wrong, the script ran into error %SETUP_EXIT_CODE%
 )
 
 pause
+exit /b %SETUP_EXIT_CODE%

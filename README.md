@@ -8,14 +8,14 @@ Beam (technical project name "xObsBeam") is an OBS plugin to transmit video and 
 
 ## Prerequisites
 
-- OBS 29.1.X+ 64 bit
+- OBS 33+ 64 bit (find older releases on GitHub for 29+ support)
 - Windows
   - tested on Windows 10 and 11
 - Linux
   - occasionally tested, but not regularly
   - binary build created on Ubuntu 22.04 WSL environment, therefore linked against glibc 2.35
 - macOS
-  - macOS 12.0+ (Universal binary supporting both Apple Silicon and Intel)
+  - macOS 15+ (Universal binary supporting both Apple Silicon and Intel)
   - for JPEG compression: install libjpeg-turbo via Homebrew (`brew install libjpeg-turbo`)
   - all other compression options and raw transmission work without extra dependencies
 
@@ -49,18 +49,29 @@ Install the same version of the plugin (different versions are never guaranteed 
 
 Before installing make sure that OBS is not running.
 
-For regular OBS installations see the operating system specific instructions below. For portable mode simply extract the .7z file into the root directory of the portable folder structure.
-
 <details>
 <summary>🟦 Windows</summary>
 
-For automatic installation just run the provided installer, then restart OBS.
+**Regular OBS Studio 33+ installation:** Run the installer (requires administrator permissions), or extract the Windows .7z archive into `%ProgramData%\obs-studio` (normally `C:\ProgramData\obs-studio`). The plugin is shared by all regular OBS installations, regardless of where OBS itself is installed.
 
-For manual installation extract the downloaded .7z file (= copy the contained obs-plugins and data folders) into the OBS Studio installation directory. The default location for this is
+**Portable OBS Studio 33+:** Extract the archive into the root of each portable installation, next to the `bin` folder. Portable OBS ignores the shared ProgramData folder, so don't use the installer for portable copies.
 
-`C:\Program Files\obs-studio`
+The archive already contains the `plugins` folder. Keep the three compression libraries next to the plugin DLL:
 
-This needs admin permissions.
+```text
+plugins\xObsBeam\
+    xObsBeam.dll
+    density.dll
+    QoirLib.dll
+    turbojpeg.dll
+    data\locale\*.ini
+```
+
+<!-- BEGIN OBS_LEGACY_PATHS -->
+**Upgrading from a [legacy location](https://obsproject.com/kb/legacy-plugin-developer-info):** The installer cleans up previous Beam installations in the detected OBS program folder and the old ProgramData layout. For manual or portable upgrades, extract the new archive, then remove the old `xObsBeam.dll` and `xObsBeam.pdb` from `obs-plugins\64bit` and the old `data\obs-plugins\xObsBeam` folder under the OBS root. Only remove old codec files from that shared directory if no other plugin uses them. If you used the old ProgramData layout, remove `plugins\xObsBeam\bin\64bit` but keep `plugins\xObsBeam\data`.
+<!-- END OBS_LEGACY_PATHS -->
+
+To uninstall, use Windows **Installed apps** for an installer-based installation, or delete just the `plugins\xObsBeam` folder for a manual installation.
 
 </details>
 
@@ -220,6 +231,14 @@ This plugin uses the following libraries/technologies:
 Compression is simply applied to each frame separately, QOI, QOIR, QOY and JPEG are image codecs and not video codecs anyway and LZ4 and Density not even tailored for images.
 
 ### Building
+
+Install the [.NET 11 SDK](https://dotnet.microsoft.com/download/dotnet/11.0) on
+each build host. The plugin is published as a self-contained NativeAOT shared
+library; OBS users do not need to install .NET separately.
+
+On Windows, run the [WSL setup script](src/scripts/wsl/build-linux-x64-wsl-setup.cmd)
+to install the .NET 11 SDK and native build tools **inside Ubuntu 22.04** for the
+Linux release task. Keep using that distro to preserve the glibc 2.35 baseline.
 
 Refer to the [building instructions for my example plugin](https://github.com/YorVeX/ObsCSharpExample#building), they will also apply here.
 

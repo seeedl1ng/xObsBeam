@@ -26,6 +26,7 @@ public class BeamReceiver(bool isRelay = false)
   int _targetPort = -1;
   string _pipeName = "";
   bool _isConnecting;
+  bool _disconnectRequested;
   ulong _frameTimestampOffset;
   readonly ConcurrentQueue<ulong> _lastRenderedFrameTimestamps = new();
   unsafe void* _turboJpegDecompress = null;
@@ -86,16 +87,19 @@ public class BeamReceiver(bool isRelay = false)
       return;
 
     _isConnecting = true;
+    _disconnectRequested = false;
     _targetHostname = hostname;
     _targetPort = port;
 
-    while (_targetHostname != "")
+    while ((_targetHostname != "") && !_disconnectRequested)
     {
       if (!_cancellationSource.TryReset())
       {
         _cancellationSource.Dispose();
         _cancellationSource = new CancellationTokenSource();
       }
+      if (_disconnectRequested)
+        break;
 
       // do peer discovery if discovery information is available
       if (!currentPeer.IsEmpty)
@@ -109,18 +113,20 @@ public class BeamReceiver(bool isRelay = false)
       }
 
       var socket = new Socket(SocketType.Stream, ProtocolType.Tcp);
+      string targetHostnameForLog = _targetHostname;
+      int targetPortForLog = _targetPort;
       try
       {
-        Module.Log($"Connecting to {_targetHostname}:{_targetPort}...", ObsLogLevel.Debug);
+        Module.Log($"Connecting to {targetHostnameForLog}:{targetPortForLog}...", ObsLogLevel.Debug);
         socket.Bind(new IPEndPoint(bindAddress, 0));
         await socket.ConnectAsync(_targetHostname, _targetPort, _cancellationSource.Token);
       }
       catch (Exception ex)
       {
-        Module.Log($"Connection to {_targetHostname}:{_targetPort} failed ({ex.GetType().Name}: {ex.Message}), retrying in 10 seconds.", ObsLogLevel.Error);
+        Module.Log($"Connection to {targetHostnameForLog}:{targetPortForLog} failed ({ex.GetType().Name}: {ex.Message}), retrying in 10 seconds.", ObsLogLevel.Error);
         try { socket.Close(); } catch { }
         try { Task.Delay(10000).Wait(_cancellationSource.Token); } catch (OperationCanceledException) { Module.Log("Retrying aborted.", ObsLogLevel.Info); break; }
-        if (_cancellationSource.IsCancellationRequested)
+        if (_cancellationSource.IsCancellationRequested || _disconnectRequested)
         {
           Module.Log("Retrying aborted.", ObsLogLevel.Info);
           break;
@@ -129,10 +135,10 @@ public class BeamReceiver(bool isRelay = false)
       }
       if (!socket.Connected)
       {
-        Module.Log($"Connection to {_targetHostname}:{_targetPort} failed, retrying in 10 seconds.", ObsLogLevel.Error);
+        Module.Log($"Connection to {targetHostnameForLog}:{targetPortForLog} failed, retrying in 10 seconds.", ObsLogLevel.Error);
         try { socket.Close(); } catch { }
         try { Task.Delay(10000).Wait(_cancellationSource.Token); } catch (OperationCanceledException) { Module.Log("Retrying aborted.", ObsLogLevel.Info); break; }
-        if (_cancellationSource.IsCancellationRequested)
+        if (_cancellationSource.IsCancellationRequested || _disconnectRequested)
         {
           Module.Log("Retrying aborted.", ObsLogLevel.Info);
           break;
@@ -156,26 +162,54 @@ public class BeamReceiver(bool isRelay = false)
       return;
 
     _isConnecting = true;
+    _disconnectRequested = false;
     _pipeName = pipeName;
-    while (_pipeName != "")
+    while ((_pipeName != "") && !_disconnectRequested)
     {
       if (!_cancellationSource.TryReset())
       {
         _cancellationSource.Dispose();
         _cancellationSource = new CancellationTokenSource();
       }
+      if (_disconnectRequested)
+        break;
       var pipeStream = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut, System.IO.Pipes.PipeOptions.Asynchronous);
+      string pipeNameForLog = pipeName; // capture locally to avoid race with Disconnect() clearing _pipeName
       try
       {
-        Module.Log($"Connecting to {_pipeName}...", ObsLogLevel.Debug);
-        await pipeStream.ConnectAsync(_cancellationSource.Token);
+        Module.Log($"Connecting to {pipeNameForLog}...", ObsLogLevel.Debug);
+        // macOS compatibility: the original OBS hang has not been reproduced or explained.
+        // In the .NET 8, 10, and 11 runtime sources, NamedPipeClientStream.ConnectAsync
+        // schedules the same synchronous ConnectInternal loop used by Connect(int).
+        // On Unix, each attempt calls synchronous Socket.Connect on a Unix-domain socket;
+        // PipeOptions.Asynchronous is applied to the pipe handle after the connection.
+        // Switching overloads does not bypass a separate kqueue-based client-connect path.
+        // See dotnet/runtime v11.0.0, NamedPipeClientStream.cs and NamedPipeClientStream.Unix.cs.
+        //
+        // Use the finite timeout so a missing sender reaches our retry path. Pass the
+        // token so Disconnect can cancel the wait between attempts. Neither the timeout
+        // nor the token can interrupt an individual Unix connect() that is already blocked.
+        //
+        // macOS follow-up: compare Connect(15_000), ConnectAsync(token), and
+        // ConnectAsync(15_000, token) in separate mock sender/receiver processes on
+        // .NET 10 and 11. Match OBS's bidirectional asynchronous byte-mode pipes and
+        // the sender's WaitForConnectionAsync. Use an external watchdog for all runs.
+        // Test a sender already listening, one starting during the wait, one starting
+        // after the first timeout, and no sender at all. Cancel during the connect wait
+        // and during retry backoff; verify that no further attempt starts and a fresh
+        // connection can still succeed. Timestamp client connect, server accept, and
+        // the first successful read/write in both directions to locate any hang.
+        // If the console mocks pass, repeat in NativeAOT and then in the OBS plugin:
+        // passing a mock does not rule out a host-specific or post-connect I/O issue.
+        const int connectTimeoutMs = 15_000;
+        await pipeStream.ConnectAsync(connectTimeoutMs, _cancellationSource.Token);
       }
       catch (Exception ex)
       {
-        Module.Log($"Connection to {_pipeName} failed ({ex.GetType().Name}: {ex.Message}), retrying in 10 seconds.", ObsLogLevel.Error);
+        Module.Log($"Connection to {pipeNameForLog} failed ({ex.GetType().Name}: {ex.Message}), retrying in 10 seconds.", ObsLogLevel.Error);
         try { pipeStream.Close(); } catch { }
         try { Task.Delay(10000).Wait(_cancellationSource.Token); } catch (OperationCanceledException) { Module.Log("Retrying aborted.", ObsLogLevel.Info); break; }
-        if (_cancellationSource.IsCancellationRequested)
+        if (_cancellationSource.IsCancellationRequested || _disconnectRequested)
         {
           Module.Log("Retrying aborted.", ObsLogLevel.Info);
           break;
@@ -184,10 +218,10 @@ public class BeamReceiver(bool isRelay = false)
       }
       if (!pipeStream.IsConnected)
       {
-        Module.Log($"Connection to {_pipeName} failed, retrying in 10 seconds.", ObsLogLevel.Error);
+        Module.Log($"Connection to {pipeNameForLog} failed, retrying in 10 seconds.", ObsLogLevel.Error);
         try { pipeStream.Close(); } catch { }
         try { Task.Delay(10000).Wait(_cancellationSource.Token); } catch (OperationCanceledException) { Module.Log("Retrying aborted.", ObsLogLevel.Info); break; }
-        if (_cancellationSource.IsCancellationRequested)
+        if (_cancellationSource.IsCancellationRequested || _disconnectRequested)
         {
           Module.Log("Retrying aborted.", ObsLogLevel.Info);
           break;
@@ -204,6 +238,7 @@ public class BeamReceiver(bool isRelay = false)
   public void Disconnect()
   {
     Module.Log("BeamReceiver Disconnect() called", ObsLogLevel.Debug);
+    _disconnectRequested = true;
     _targetHostname = "";
     _targetPort = -1;
     _pipeName = "";
@@ -657,6 +692,10 @@ public class BeamReceiver(bool isRelay = false)
                     else
                       TurboJpegDecompressToBgra(receivedFrameData, (int)rawVideoDataSize, rawDataBuffer, (int)videoHeader.Width, (int)videoHeader.Height, videoHeader.Format);
                     break;
+                  default:
+                    Module.Log($"Unsupported compression type {videoHeader.Compression} received. Frame dropped.", ObsLogLevel.Error);
+                    RawDataBufferPool.Return(rawDataBuffer);
+                    goto ConsumeVideoPayload;
                 }
               }
 
@@ -672,6 +711,7 @@ public class BeamReceiver(bool isRelay = false)
               else
                 FrameBuffer.ProcessFrame(new Beam.BeamVideoData(videoHeader, rawDataBuffer, frameReceivedTime, renderDelayAverage));
             }
+ConsumeVideoPayload:
             long receiveLength = readResult.Buffer.Length; // remember this here, before the buffer is invalidated with the next line
             pipeReader.AdvanceTo(readResult.Buffer.GetPosition(videoHeader.DataSize), readResult.Buffer.End);
 

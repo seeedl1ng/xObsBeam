@@ -11,7 +11,7 @@ case "${1:-}" in
 esac
 rid="$1"
 OUTPUT_DIR="$SRC_DIR/publish/$rid"
-export MACOSX_DEPLOYMENT_TARGET=12.0
+export MACOSX_DEPLOYMENT_TARGET="$MACOS_PLUGIN_MIN_VERSION"
 
 # Validate all prebuilts before starting the expensive NativeAOT build. MSBuild
 # copies the same inventory into both normal build and publish output.
@@ -20,7 +20,9 @@ while IFS= read -r relative; do
   validate_macos_binary "$NATIVE_CODEC_ROOT/lib/$relative" "$arch"
 done <<< "$paths"
 
-dotnet publish "$SRC_DIR" -c Release -o "$OUTPUT_DIR" -r "$rid" \
+cd "$SRC_DIR"
+dotnet publish -c Release -o "$OUTPUT_DIR" -r "$rid" \
+  /p:AppleMinOSVersion="$MACOS_PLUGIN_MIN_VERSION" \
   /p:DefineConstants=MACOS /p:NativeLib=Shared /p:SelfContained=true
-validate_macos_binary "$OUTPUT_DIR/xObsBeam.dylib" "$arch"
+validate_macos_binary "$OUTPUT_DIR/xObsBeam.dylib" "$arch" "$MACOS_PLUGIN_MIN_VERSION"
 echo "Published $rid to $OUTPUT_DIR using checked-in native codecs."
