@@ -917,7 +917,11 @@ public class Source
         // label that can display the current delays for an active feed
         var receiveAndRenderDelayProperty = ObsProperties.obs_properties_add_text(properties, (sbyte*)propertyReceiveAndRenderDelayId, (sbyte*)propertyReceiveAndRenderDelayCaption, obs_text_type.OBS_TEXT_INFO);
         ObsProperties.obs_property_set_long_description(receiveAndRenderDelayProperty, (sbyte*)propertyReceiveAndRenderDelayText);
+        #if OBS32
+        var receiveAndRenderDelayRefreshButton = ObsProperties.obs_properties_add_button(properties, (sbyte*)propertyReceiveAndRenderDelayRefreshButtonId, (sbyte*)propertyReceiveAndRenderDelayRefreshButtonCaption, &ReceiveAndRenderDelayRefreshButtonClickedEventHandler);
+#else
         var receiveAndRenderDelayRefreshButton = ObsProperties.obs_properties_add_button2(properties, (sbyte*)propertyReceiveAndRenderDelayRefreshButtonId, (sbyte*)propertyReceiveAndRenderDelayRefreshButtonCaption, &ReceiveAndRenderDelayRefreshButtonClickedEventHandler, data);
+#endif
 
         ObsProperties.obs_property_set_long_description(receiveAndRenderDelayRefreshButton, (sbyte*)propertyReceiveAndRenderDelayRefreshButtonText);
         var frameBufferTimeProperty = ObsProperties.obs_properties_add_int_slider(properties, (sbyte*)propertyFrameBufferTimeId, (sbyte*)propertyFrameBufferTimeCaption, 0, 5000, 100);
@@ -935,7 +939,11 @@ public class Source
         // label that can display the current delays for an active feed
         var receiveDelayProperty = ObsProperties.obs_properties_add_text(properties, (sbyte*)propertyReceiveAndRenderDelayId, (sbyte*)propertyReceiveDelayCaption, obs_text_type.OBS_TEXT_INFO);
         ObsProperties.obs_property_set_long_description(receiveDelayProperty, (sbyte*)propertyReceiveDelayText);
+        #if OBS32
+        var receiveAndRenderDelayRefreshButton = ObsProperties.obs_properties_add_button(properties, (sbyte*)propertyReceiveAndRenderDelayRefreshButtonId, (sbyte*)propertyReceiveAndRenderDelayRefreshButtonCaption, &ReceiveAndRenderDelayRefreshButtonClickedEventHandler);
+#else
         var receiveAndRenderDelayRefreshButton = ObsProperties.obs_properties_add_button2(properties, (sbyte*)propertyReceiveAndRenderDelayRefreshButtonId, (sbyte*)propertyReceiveAndRenderDelayRefreshButtonCaption, &ReceiveAndRenderDelayRefreshButtonClickedEventHandler, data);
+#endif
       }
 
       // connection type selection group
