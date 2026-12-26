@@ -2,6 +2,9 @@
 
   <PropertyGroup>
     <TargetFramework>net11.0</TargetFramework>
+    <NetObsBindingsVersion Condition="'$(NetObsBindingsVersion)' == ''">33.0.3</NetObsBindingsVersion>
+    <NetObsBindingsVersion Condition="'$(ObsApiLevel)' == '32'">32.0.0</NetObsBindingsVersion>
+    <DefineConstants Condition="'$(ObsApiLevel)' == '32'">$(DefineConstants);OBS32</DefineConstants>
     <EnableNETAnalyzers>true</EnableNETAnalyzers>
     <AnalysisLevel>latest</AnalysisLevel>
     <ImplicitUsings>enable</ImplicitUsings>
@@ -20,7 +23,7 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <PackageReference Include="NetObsBindings" Version="33.0.3" />
+    <PackageReference Include="NetObsBindings" Version="$(NetObsBindingsVersion)" />
     <PackageReference Include="K4os.Compression.LZ4" Version="1.3.10" />
   </ItemGroup>
 
