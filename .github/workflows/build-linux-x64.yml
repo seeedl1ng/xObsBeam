@@ -1,7 +1,10 @@
-name: Build xObsBeam (Linux x64)
+name: Build xObsBeam
 
 on:
   push:
+    branches:
+      - main
+  pull_request:
     branches:
       - main
   workflow_dispatch:
@@ -10,6 +13,71 @@ permissions:
   contents: read
 
 jobs:
+  build-windows-x64:
+    name: Windows x64
+    runs-on: windows-2022
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install .NET 11 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 11.0.x
+
+      - name: Publish plugin
+        shell: pwsh
+        run: |
+          dotnet --info
+          dotnet publish src/xObsBeam.csproj `
+            --configuration Release `
+            --output "$env:GITHUB_WORKSPACE/artifacts/publish/win-x64" `
+            --runtime win-x64 `
+            /p:DefineConstants=WINDOWS `
+            /p:NativeLib=Shared `
+            /p:SelfContained=true
+
+      - name: Package OBS plugin
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $publish = Join-Path $env:GITHUB_WORKSPACE 'artifacts/publish/win-x64'
+          $release = Join-Path $env:GITHUB_WORKSPACE 'artifacts/release-windows'
+          $plugin = Join-Path $release 'plugins/xObsBeam'
+
+          & src/scripts/native-codecs.ps1 -RuntimeIdentifier win-x64 -Action Validate -SourceDirectory $publish
+          if ($LASTEXITCODE -ne 0) { throw 'Native codec validation failed.' }
+
+          if (-not (Test-Path (Join-Path $publish 'xObsBeam.dll'))) {
+            throw 'xObsBeam.dll was not produced.'
+          }
+          if (-not (Test-Path 'src/locale/en-US.ini')) {
+            throw 'Locale files are missing.'
+          }
+
+          New-Item -ItemType Directory -Force -Path (Join-Path $plugin 'data/locale') | Out-Null
+          Copy-Item (Join-Path $publish 'xObsBeam.dll') $plugin
+          if (Test-Path (Join-Path $publish 'xObsBeam.pdb')) {
+            Copy-Item (Join-Path $publish 'xObsBeam.pdb') $plugin
+          }
+          & src/scripts/native-codecs.ps1 -RuntimeIdentifier win-x64 -Action Copy -SourceDirectory $publish -DestinationPath $plugin
+          if ($LASTEXITCODE -ne 0) { throw 'Copying native codecs failed.' }
+          Copy-Item 'src/locale/*.ini' (Join-Path $plugin 'data/locale') -Force
+
+          $archive = Join-Path $env:GITHUB_WORKSPACE 'artifacts/xObsBeam-windows-x64.zip'
+          Compress-Archive -Path (Join-Path $release '*') -DestinationPath $archive -CompressionLevel Optimal
+          Get-FileHash $archive -Algorithm SHA256 | Format-List
+          Get-Item $archive | Format-List Name, Length
+
+      - name: Upload Windows plugin archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: xObsBeam-windows-x64
+          path: artifacts/xObsBeam-windows-x64.zip
+          if-no-files-found: error
+          retention-days: 14
+
   build-linux-x64:
     name: Linux x64 (glibc 2.35)
     runs-on: ubuntu-22.04
@@ -23,10 +91,10 @@ jobs:
           sudo apt-get update
           sudo apt-get install --yes clang build-essential zlib1g-dev
 
-      - name: Install .NET 10 SDK
+      - name: Install .NET 11 SDK
         uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: 10.0.x
+          dotnet-version: 11.0.x
 
       - name: Publish plugin
         run: |
@@ -61,7 +129,7 @@ jobs:
           file "$plugin_file"
           ldd "$plugin_file"
 
-          release_root="$GITHUB_WORKSPACE/artifacts/release"
+          release_root="$GITHUB_WORKSPACE/artifacts/release-linux"
           plugin_root="$release_root/.config/obs-studio/plugins/xObsBeam"
 
           mkdir -p "$plugin_root/bin/64bit" "$plugin_root/data/locale"
@@ -73,7 +141,7 @@ jobs:
           sha256sum "$archive"
           ls -lh "$archive"
 
-      - name: Upload Debian/Ubuntu plugin archive
+      - name: Upload Linux plugin archive
         uses: actions/upload-artifact@v4
         with:
           name: xObsBeam-linux-x64-glibc-2.35
