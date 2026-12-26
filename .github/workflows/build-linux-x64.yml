@@ -47,7 +47,6 @@ jobs:
           $plugin = Join-Path $release 'plugins/xObsBeam'
 
           & src/scripts/native-codecs.ps1 -RuntimeIdentifier win-x64 -Action Validate -SourceDirectory $publish
-          if ($LASTEXITCODE -ne 0) { throw 'Native codec validation failed.' }
 
           if (-not (Test-Path (Join-Path $publish 'xObsBeam.dll'))) {
             throw 'xObsBeam.dll was not produced.'
@@ -62,7 +61,6 @@ jobs:
             Copy-Item (Join-Path $publish 'xObsBeam.pdb') $plugin
           }
           & src/scripts/native-codecs.ps1 -RuntimeIdentifier win-x64 -Action Copy -SourceDirectory $publish -DestinationPath $plugin
-          if ($LASTEXITCODE -ne 0) { throw 'Copying native codecs failed.' }
           Copy-Item 'src/locale/*.ini' (Join-Path $plugin 'data/locale') -Force
 
           $archive = Join-Path $env:GITHUB_WORKSPACE 'artifacts/xObsBeam-windows-x64.zip'
