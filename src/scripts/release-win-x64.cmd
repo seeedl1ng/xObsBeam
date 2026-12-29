@@ -1,7 +1,11 @@
 @echo off
 setlocal
 cd /d "%~dp0" || exit /b 1
-for %%I in (..\..\.) do set "ProjectName=%%~nxI"
+set "ProjectName="
+for %%I in ("..\*.csproj") do (
+    if defined ProjectName exit /b 1
+    set "ProjectName=%%~nI"
+)
 if not defined ProjectName exit /b 1
 set "Publish=..\publish\win-x64"
 set "Release=..\release\win-x64"

@@ -1,22 +1,12 @@
 #!/bin/bash
-# Build macOS Universal Binary (.plugin bundle) for xObsBeam
-# Creates a single .plugin that contains both arm64 and x86_64 architectures.
-#
-# This script builds the .NET NativeAOT plugin for both architectures and
-# combines it and the checked-in native codec prebuilts with lipo into
-# universal binaries. libjpeg-turbo (turbojpeg) is NOT bundled; it is expected to
-# be installed via Homebrew (brew install libjpeg-turbo) on the target machine.
-
+# Build a universal OBS plugin from the two validated architecture builds.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 SRC_DIR="$(dirname "$SCRIPT_DIR")"
-PROJECT_ROOT="$(dirname "$SRC_DIR")"
-OUTPUT_DIR="$SRC_DIR/publish"
 source "$SCRIPT_DIR/native-codecs.sh"
-PLUGIN_NAME="xObsBeam"
-# xObsBeam uses <VersionPrefix> in the csproj (not <AssemblyVersion> like the reference project)
-VERSION=$(grep -o '<VersionPrefix>[^<]*' "$SRC_DIR/xObsBeam.csproj" | sed 's/<VersionPrefix>//')
+macos_project
+OUTPUT_DIR="$SRC_DIR/publish"
 
 echo "=== Building $PLUGIN_NAME v$VERSION for macOS Universal ==="
 
@@ -68,7 +58,7 @@ rm -rf "$STAGING_ROOT"
 mkdir -p "$BUNDLE_BIN_DIR"
 mkdir -p "$BUNDLE_DATA_DIR/locale"
 
-# Copy the universal plugin binary (keeps .dylib name in staging, release script strips it for the plugin bundle)
+# OBS expects the bundle executable without the .dylib extension.
 cp "$UNIVERSAL_DIR/$PLUGIN_NAME.dylib" "$BUNDLE_BIN_DIR/$PLUGIN_NAME"
 
 # Copy the bundled universal native libraries
@@ -76,46 +66,14 @@ while IFS= read -r relative; do
   cp "$UNIVERSAL_DIR/${relative##*/}" "$BUNDLE_BIN_DIR/"
 done <<< "$native_paths"
 
-# Copy locale files
-if [ -d "$SRC_DIR/locale" ]; then
-  cp "$SRC_DIR/locale/"*.ini "$BUNDLE_DATA_DIR/locale/"
-  echo "Copied locale files ($(ls "$SRC_DIR/locale/"*.ini 2>/dev/null | wc -l | tr -d ' ') files: $(ls "$SRC_DIR/locale/"*.ini 2>/dev/null | xargs -n1 basename | tr '\n' ' '))"
-fi
+# A missing default locale must fail the build, not create an incomplete bundle.
+test -s "$SRC_DIR/locale/en-US.ini"
+cp "$SRC_DIR/locale/"*.ini "$BUNDLE_DATA_DIR/locale/"
 
 # 5. Create Info.plist in staging (metadata for the plugin bundle)
 echo ""
 echo "[5/7] Creating Info.plist..."
-cat > "$STAGING_ROOT/Info.plist" << PLISTEOF
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>CFBundleDevelopmentRegion</key>
-    <string>English</string>
-    <key>CFBundleExecutable</key>
-    <string>$PLUGIN_NAME</string>
-    <key>CFBundleIdentifier</key>
-    <string>com.yorvex.xobsbeam</string>
-    <key>CFBundleInfoDictionaryVersion</key>
-    <string>6.0</string>
-    <key>CFBundleName</key>
-    <string>$PLUGIN_NAME</string>
-    <key>CFBundlePackageType</key>
-    <string>BNDL</string>
-    <key>CFBundleShortVersionString</key>
-    <string>$VERSION</string>
-    <key>CFBundleVersion</key>
-    <string>$VERSION</string>
-    <key>NSHumanReadableCopyright</key>
-    <string>© 2023-2026 YorVeX, https://github.com/YorVeX. Licensed under MIT.</string>
-    <key>CFBundleGetInfoString</key>
-    <string>$VERSION, Copyright © 2023-2026 YorVeX</string>
-    <key>LSMinimumSystemVersion</key>
-    <string>$MACOS_PLUGIN_MIN_VERSION</string>
-</dict>
-</plist>
-PLISTEOF
-echo "Info.plist created"
+write_plugin_plist "$STAGING_ROOT/Info.plist"
 
 # 6. Verify staging structure
 echo ""
