@@ -1149,15 +1149,22 @@ public class Source
       ObsProperties.obs_property_text_set_info_type(peerDiscoveryIdentifierConflictWarning, obs_text_info_type.OBS_TEXT_INFO_WARNING);
 
       fixed (byte* refreshId = "refresh_feeds"u8,
-        refreshCaption = Encoding.UTF8.GetBytes("\u21bb " + Module.ObsTextString("PeerDiscoveryAvailableFeedsCaption") + "\0"),
-        unicastId = "discovery_unicast"u8, unicastCaption = "UDP Unicast"u8,
+        refreshCaption = Module.ObsText("PeerDiscoveryRefreshCaption"),
+        refreshText = Module.ObsText("PeerDiscoveryRefreshText"),
+        unicastId = "discovery_unicast"u8,
+        unicastCaption = Module.ObsText("PeerDiscoveryUnicastCaption"),
+        unicastText = Module.ObsText("PeerDiscoveryUnicastText"),
         addressId = "discovery_address"u8,
-        addressCaption = Encoding.UTF8.GetBytes(Module.ObsTextString("TargetHostCaption") + " (UDP IPv4)\0"))
+        addressCaption = Module.ObsText("PeerDiscoveryAddressCaption"),
+        addressText = Module.ObsText("PeerDiscoveryAddressText"))
       {
         var unicast = ObsProperties.obs_properties_add_bool(properties, (sbyte*)unicastId, (sbyte*)unicastCaption);
+        ObsProperties.obs_property_set_long_description(unicast, (sbyte*)unicastText);
         ObsProperties.obs_property_set_modified_callback(unicast, &UnicastChanged);
-        ObsProperties.obs_properties_add_text(properties, (sbyte*)addressId, (sbyte*)addressCaption, obs_text_type.OBS_TEXT_DEFAULT);
-        ObsProperties.obs_properties_add_button2(properties, (sbyte*)refreshId, (sbyte*)refreshCaption, &RefreshFeedsClicked, data);
+        var address = ObsProperties.obs_properties_add_text(properties, (sbyte*)addressId, (sbyte*)addressCaption, obs_text_type.OBS_TEXT_DEFAULT);
+        ObsProperties.obs_property_set_long_description(address, (sbyte*)addressText);
+        var refresh = ObsProperties.obs_properties_add_button2(properties, (sbyte*)refreshId, (sbyte*)refreshCaption, &RefreshFeedsClicked, data);
+        ObsProperties.obs_property_set_long_description(refresh, (sbyte*)refreshText);
       }
       thisSource.PopulateFeeds(peerDiscoveryAvailablePipeFeedsList, peerDiscoveryAvailableSocketFeedsList, peerDiscoveryIdentifierConflictWarning);
 
