@@ -300,6 +300,8 @@ public static class Module
     SettingsDialog.Save();
     SettingsDialog.Dispose();
     Output.Dispose();
+    Source.StopDiscovery();
+    PeerDiscovery.Shutdown();
   }
 
   [UnmanagedCallersOnly(EntryPoint = "obs_module_set_locale", CallConvs = [typeof(CallConvCdecl)])]

@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: © 2023-2024 YorVeX, https://github.com/YorVeX
+// SPDX-FileCopyrightText: © 2023-2026 YorVeX, https://github.com/YorVeX
 // SPDX-License-Identifier: MIT
 
 using System.Net;
@@ -18,106 +18,75 @@ namespace xObsBeam;
 public static partial class NetworkInterfaces
 {
 
-  private static NetworkInterface[] _networkInterfaces = [];
-  private static List<(UnicastIPAddressInformation, string)> _unicastAddressesWithIds = [];
-  private static List<IPAddress> _multicastInterfaceIps = [];
-  private static readonly object _networkInterfacesLock = new();
+  internal readonly record struct InterfaceAddress(IPAddress Address, string Id, int Index, bool Multicast);
 
-  public static NetworkInterface[] AllNetworkInterfaces
-  {
-    get
-    {
-      lock (_networkInterfacesLock)
-        return _networkInterfaces;
-    }
-    private set
-    {
-      lock (_networkInterfacesLock)
-        _networkInterfaces = value;
-    }
-  }
+  static readonly Lock _refreshLock = new();
+  static volatile NetworkInterface[] _networkInterfaces = [];
+  static volatile InterfaceAddress[] _addresses = [];
+  public static NetworkInterface[] AllNetworkInterfaces => _networkInterfaces;
+  internal static InterfaceAddress[] Addresses => _addresses;
+  internal static event Action? Changed;
 
-  public static List<IPAddress> MulticastInterfaceIps
-  {
-    get
-    {
-      lock (_networkInterfacesLock)
-        return _multicastInterfaceIps;
-    }
-    private set
-    {
-      lock (_networkInterfacesLock)
-        _multicastInterfaceIps = value;
-    }
-  }
-
-  public static List<(UnicastIPAddressInformation, string)> UnicastAddressesWithIds
-  {
-    get
-    {
-      lock (_networkInterfacesLock)
-        return _unicastAddressesWithIds;
-    }
-    private set
-    {
-      lock (_networkInterfacesLock)
-        _unicastAddressesWithIds = value;
-    }
-  }
-
-  // this is not called before the first method from this class was used, meaning the first call to GetAllNetworkInterfaces() or GetUnicastAddressesWithIds() will implicitly invoke this
   static NetworkInterfaces()
   {
     UpdateNetworkInterfaces();
-    NetworkChange.NetworkAvailabilityChanged += (sender, e) =>
-    {
-      Module.Log($"Received NetworkAvailabilityChanged event.", ObsLogLevel.Debug);
-      UpdateNetworkInterfaces();
-    };
-    NetworkChange.NetworkAddressChanged += (sender, e) =>
-    {
-      Module.Log($"Received NetworkAddressChanged event.", ObsLogLevel.Debug);
-      UpdateNetworkInterfaces();
-    };
+    NetworkChange.NetworkAvailabilityChanged += OnNetworkChanged;
+    NetworkChange.NetworkAddressChanged += OnNetworkChanged;
+  }
+
+  private static void OnNetworkChanged(object? sender, EventArgs e)
+  {
+    UpdateNetworkInterfaces();
+  }
+
+  internal static void StopMonitoring()
+  {
+    NetworkChange.NetworkAvailabilityChanged -= OnNetworkChanged;
+    NetworkChange.NetworkAddressChanged -= OnNetworkChanged;
   }
 
   public static void UpdateNetworkInterfaces()
   {
-    var networkInterfacesWithIds = new List<(UnicastIPAddressInformation, string)>();
-    var multicastInterfaceIps = new List<IPAddress>();
-    Module.Log($"Refreshing list of network interfaces...", ObsLogLevel.Debug);
-    var networkInterfaces = NetworkInterface.GetAllNetworkInterfaces();
-    foreach (var networkInterface in networkInterfaces)
+    lock (_refreshLock)
     {
-      if (networkInterface.OperationalStatus == OperationalStatus.Up)
+      var addresses = new List<InterfaceAddress>();
+      try
       {
-        var ipProperties = networkInterface.GetIPProperties();
-        foreach (var ip in ipProperties.UnicastAddresses)
+        var interfaces = NetworkInterface.GetAllNetworkInterfaces();
+        foreach (var adapter in interfaces)
         {
-          if (ip.Address.AddressFamily == AddressFamily.InterNetwork)
+          if (adapter.OperationalStatus != OperationalStatus.Up || !adapter.Supports(NetworkInterfaceComponent.IPv4))
+            continue;
+          try
           {
-            // remember working unicast addresses (this includes localhost and virtual interfaces)
-            string identifierString = networkInterface.NetworkInterfaceType == NetworkInterfaceType.Loopback ? "localhost" : networkInterface.GetPhysicalAddress().ToString();
-            if (string.IsNullOrEmpty(identifierString))
-              identifierString = networkInterface.Name;
-            string hashIdentifier = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(identifierString)));
-            networkInterfacesWithIds.Add((ip, hashIdentifier));
-            // Module.Log("NIC: \"" + networkInterface.Name + "\": " + ip.Address + " / " + identifierString + " / " + hashIdentifier, ObsLogLevel.Debug);
-
-            // remember multicast capable interfaces (this does not include localhost and virtual interfaces)
-            if ((networkInterface.NetworkInterfaceType != NetworkInterfaceType.Loopback) && networkInterface.SupportsMulticast && (ipProperties.MulticastAddresses.Count > 0))
-              multicastInterfaceIps.Add(ip.Address);
+            var properties = adapter.GetIPProperties();
+            var index = properties.GetIPv4Properties().Index;
+            var loopback = adapter.NetworkInterfaceType == NetworkInterfaceType.Loopback;
+            string identifier = loopback ? "localhost" : adapter.GetPhysicalAddress().ToString();
+            if (string.IsNullOrEmpty(identifier))
+              identifier = adapter.Name;
+            string id = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(identifier)));
+            foreach (var ip in properties.UnicastAddresses)
+            {
+              if (ip.Address.AddressFamily == AddressFamily.InterNetwork && !ip.Address.Equals(IPAddress.Any))
+                addresses.Add(new InterfaceAddress(ip.Address, id, index, !loopback && adapter.SupportsMulticast));
+            }
+          }
+          catch (Exception ex) when (ex is NetworkInformationException or PlatformNotSupportedException)
+          {
+            Module.Log($"Cannot read interface {adapter.Name}: {ex.Message}", ObsLogLevel.Warning);
           }
         }
+        _networkInterfaces = interfaces;
+        _addresses = [.. addresses];
+      }
+      catch (NetworkInformationException ex)
+      {
+        Module.Log($"Cannot enumerate network interfaces: {ex.Message}", ObsLogLevel.Warning);
+        return;
       }
     }
-    lock (_networkInterfacesLock)
-    {
-      _networkInterfaces = networkInterfaces;
-      _unicastAddressesWithIds = networkInterfacesWithIds;
-      _multicastInterfaceIps = multicastInterfaceIps;
-    }
-    Module.Log($"Refreshing list of network interfaces done.", ObsLogLevel.Debug);
+    Changed?.Invoke();
   }
 
   // source: https://regex101.com/r/JCLOZL/15
