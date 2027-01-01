@@ -1,4 +1,4 @@
-﻿// SPDX-FileCopyrightText: © 2023-2026 YorVeX, https://github.com/YorVeX
+// SPDX-FileCopyrightText: © 2023-2026 YorVeX, https://github.com/YorVeX
 // SPDX-License-Identifier: MIT
 
 using System.Collections.Concurrent;
@@ -35,6 +35,8 @@ public class Source
   #region Class fields
   static uint _sourceCount;
   static readonly ConcurrentDictionary<uint, Source> _sourceList = new();
+  static readonly Dictionary<CancellationTokenSource, Task> _refreshTasks = [];
+  static bool _unloading;
   #endregion Class fields
 
   #region Source instance fields
@@ -43,6 +45,15 @@ public class Source
   BeamReceiver BeamReceiver = new();
   public bool NetworkInterfacesHaveLocalAddress { get; private set; }
   IntPtr ContextPointer;
+  IntPtr _source;
+  IntPtr _settings;
+  readonly Lock _discoveryLock = new();
+  PeerDiscovery.Peer[] _feeds = [];
+  PeerDiscovery.Peer[] _lastScan = [];
+  long _refreshedAt;
+  IPAddress? _discoveryAddress;
+  CancellationTokenSource? _refreshCancellation;
+  volatile bool _destroyed;
   ulong CurrentVideoTimestamp;
   ulong CurrentAudioTimestamp;
   int RenderDelayLimit;
@@ -124,14 +135,14 @@ public class Source
     ObsBmem.bfree(filterInfo);
   }
 
-  private static unsafe Source GetSource(obs_source* source)
+  private static unsafe uint GetSourceId(obs_source* source)
   {
-    return _sourceList.First(x => (((Context*)x.Value.ContextPointer)->Source == source)).Value;
+    return _sourceList.FirstOrDefault(x => x.Value._source == (IntPtr)source).Key;
   }
 
   private static unsafe Source GetSource(obs_data* settings)
   {
-    return _sourceList.First(x => (((Context*)x.Value.ContextPointer)->Settings == settings)).Value;
+    return _sourceList.First(x => x.Value._settings == (IntPtr)settings).Value;
   }
 
   private static unsafe Source GetSource(void* data)
@@ -178,7 +189,19 @@ public class Source
     }
   }
 
-  private unsafe void Connect()
+  private void Connect()
+  {
+    lock (_connectionLock)
+    {
+      if (_destroyed)
+        return;
+      CancelReconnect();
+      Interlocked.Increment(ref BeamReceiver.ConnectionVersion);
+      ConnectCore();
+    }
+  }
+
+  private unsafe void ConnectCore()
   {
     var context = (Context*)ContextPointer;
     var settings = context->Settings;
@@ -262,7 +285,7 @@ public class Source
           try
           {
             var selectedPeer = PeerDiscovery.Peer.FromListItemValue(availableFeedsListSelection);
-            BeamReceiver.Connect(NetworkInterfaceAddress, selectedPeer.IP, selectedPeer.Port, selectedPeer);
+            BeamReceiver.Connect(NetworkInterfaceAddress, selectedPeer.IP, selectedPeer.Port, selectedPeer, GetDiscoveryAddress(settings, selectedPeer));
           }
           catch
           {
@@ -277,12 +300,152 @@ public class Source
     }
   }
 
-  private unsafe void DiscoverFeeds(obs_property* peerDiscoveryAvailablePipeFeedsList, obs_property* peerDiscoveryAvailableSocketFeedsList, obs_property* peerDiscoveryIdentifierConflictWarningProperty)
+  private static unsafe IPAddress? GetDiscoveryAddress(obs_data* settings, PeerDiscovery.Peer saved)
+  {
+    fixed (byte* enabled = "discovery_unicast"u8, target = "discovery_address"u8, host = "host"u8)
+    {
+      if (ObsData.obs_data_get_bool(settings, (sbyte*)enabled) == 0)
+        return null;
+      string? address = (Marshal.PtrToStringUTF8((IntPtr)ObsData.obs_data_get_string(settings, (sbyte*)target)) ?? "").Trim();
+      if (address.Length == 0)
+        address = saved.IsEmpty ? Marshal.PtrToStringUTF8((IntPtr)ObsData.obs_data_get_string(settings, (sbyte*)host)) : saved.IP;
+      return IPAddress.TryParse(address, out var ip) && ip.AddressFamily == AddressFamily.InterNetwork ? ip : null;
+    }
+  }
+
+  private unsafe PeerDiscovery.Peer[] GetFeeds(bool force)
+  {
+    var context = (Context*)ContextPointer;
+    var saved = default(PeerDiscovery.Peer);
+    fixed (byte* key = "available_socket_feeds_list"u8)
+    {
+      string value = Marshal.PtrToStringUTF8((IntPtr)ObsData.obs_data_get_string(context->Settings, (sbyte*)key)) ?? "";
+      if (value.Contains(PeerDiscovery.StringSeparator, StringComparison.Ordinal))
+      {
+        try { saved = PeerDiscovery.Peer.FromListItemValue(value); }
+        catch (Exception ex) when (ex is ArgumentException or FormatException or OverflowException or IndexOutOfRangeException)
+        {
+          Module.Log($"Invalid saved feed: {ex.Message}", ObsLogLevel.Warning);
+        }
+      }
+    }
+    var address = GetDiscoveryAddress(context->Settings, saved);
+    lock (_discoveryLock)
+    {
+      long age = Environment.TickCount64 - _refreshedAt;
+      if (_destroyed || (!force && Equals(address, _discoveryAddress) &&
+          (_refreshCancellation != null || (_refreshedAt != 0 && age < 3000))))
+        return _feeds;
+      if (_refreshedAt == 0 || age > 15000 || !Equals(address, _discoveryAddress))
+      {
+        if (!force)
+        {
+          _feeds = [];
+          _refreshedAt = 0;
+        }
+        _lastScan = [];
+      }
+      _refreshCancellation?.Cancel();
+      lock (_refreshTasks)
+      {
+        if (_unloading)
+          return _feeds;
+        var weak = (IntPtr)Obs.obs_source_get_weak_source(context->Source);
+        if (weak == IntPtr.Zero)
+          return _feeds;
+        _discoveryAddress = address;
+        var cancellation = _refreshCancellation = new CancellationTokenSource();
+        _refreshTasks.Add(cancellation, Task.Run(() => RefreshFeedsAsync(weak, address, cancellation)));
+      }
+      return _feeds;
+    }
+  }
+
+  private async Task RefreshFeedsAsync(IntPtr weak, IPAddress? address, CancellationTokenSource cancellation)
+  {
+    try
+    {
+      var found = await PeerDiscovery.DiscoverAsync(address, cancellation.Token);
+      bool changed;
+      lock (_discoveryLock)
+      {
+        if (_destroyed || cancellation != _refreshCancellation)
+          return;
+        // Keep a feed through one missed scan, but replace changed endpoints immediately.
+        var identities = found.Select(peer => (peer.ConnectionType, peer.Identifier, peer.InterfaceId)).ToHashSet();
+        var retained = _lastScan.Where(old => !identities.Contains((old.ConnectionType, old.Identifier, old.InterfaceId)));
+        var feeds = found.Concat(retained).Order().ToArray();
+        changed = !_feeds.SequenceEqual(feeds);
+        _feeds = feeds;
+        _lastScan = found;
+        _refreshedAt = Environment.TickCount64;
+      }
+      if (changed && !cancellation.IsCancellationRequested)
+        NotifyFeedChange(weak);
+    }
+    catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { }
+    catch (Exception ex)
+    {
+      Module.Log($"Peer discovery failed: {ex.Message}", ObsLogLevel.Warning);
+    }
+    finally
+    {
+      unsafe { Obs.obs_weak_source_release((obs_weak_source*)weak); }
+      lock (_discoveryLock)
+      {
+        if (cancellation == _refreshCancellation)
+          _refreshCancellation = null;
+        lock (_refreshTasks)
+          _refreshTasks.Remove(cancellation);
+        cancellation.Dispose();
+      }
+    }
+  }
+
+  internal static void StopDiscovery()
+  {
+    Task[] pending;
+    lock (_refreshTasks)
+    {
+      _unloading = true;
+      foreach (var cancellation in _refreshTasks.Keys.ToArray())
+        cancellation.Cancel();
+      pending = [.. _refreshTasks.Values];
+    }
+    Task.WhenAll(pending).GetAwaiter().GetResult();
+  }
+
+  private static unsafe void NotifyFeedChange(IntPtr weak)
+  {
+    var source = Obs.obs_weak_source_get_source((obs_weak_source*)weak);
+    if (source == null)
+      return;
+    try { Obs.obs_source_update_properties(source); }
+    finally { Obs.obs_source_release(source); }
+  }
+
+  [UnmanagedCallersOnly(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+  private static unsafe byte UnicastChanged(obs_properties* properties, obs_property* prop, obs_data* settings)
+  {
+    fixed (byte* enabled = "discovery_unicast"u8, target = "discovery_address"u8)
+      ObsProperties.obs_property_set_enabled(ObsProperties.obs_properties_get(properties, (sbyte*)target), ObsData.obs_data_get_bool(settings, (sbyte*)enabled));
+    return 1;
+  }
+
+  [UnmanagedCallersOnly(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+  private static unsafe byte RefreshFeedsClicked(obs_properties* properties, obs_property* prop, void* data)
+  {
+    if (data != null)
+      GetSource(data).GetFeeds(true);
+    return 0;
+  }
+
+  private unsafe void PopulateFeeds(obs_property* peerDiscoveryAvailablePipeFeedsList, obs_property* peerDiscoveryAvailableSocketFeedsList, obs_property* peerDiscoveryIdentifierConflictWarningProperty)
   {
     var context = (Context*)ContextPointer;
     var settings = context->Settings;
 
-    var discoveredPeers = PeerDiscovery.Discover();
+    var discoveredPeers = GetFeeds(false);
     bool foundPipePeers = false;
     bool foundSocketPeers = false;
     bool foundExactPreviousPipePeer = false;
@@ -324,6 +487,7 @@ public class Source
       var previousPipeFeedsListSelectionName = previousPipePeer.PipeListItemName;
       var previousSocketFeedsListSelectionName = previousSocketPeer.SocketListItemName;
       var newSocketFeedsListSelectionValue = "";
+      int matchingSockets = 0;
 
       ObsProperties.obs_property_list_clear(peerDiscoveryAvailablePipeFeedsList);
       ObsProperties.obs_property_list_clear(peerDiscoveryAvailableSocketFeedsList);
@@ -370,8 +534,11 @@ public class Source
             if (versionMatch && (previousSocketFeedsListSelectionValue == peerSocketItemValue))
               foundExactPreviousSocketPeer = true;
             string peerSocketItemUniqueIdentifier = peer.SocketUniqueIdentifier;
-            if (versionMatch && (previousPeerSocketItemUniqueIdentifier == peerSocketItemUniqueIdentifier)) // this matches even when IP and/or port have changed, so we can restore the previous selection, but with updated IP/port
+            if (versionMatch && previousPeerSocketItemUniqueIdentifier == peerSocketItemUniqueIdentifier && previousSocketPeer.SenderType == peer.SenderType)
+            {
+              matchingSockets++;
               newSocketFeedsListSelectionValue = peerSocketItemValue;
+            }
             ObsProperties.obs_property_list_add_string(peerDiscoveryAvailableSocketFeedsList, (sbyte*)peerListSocketItemName, (sbyte*)peerListSocketItemValue);
             if (!versionMatch ||
                (IsRelay && (peer.SenderType == Beam.SenderTypes.Relay) && (peer.Identifier == BeamReceiver.SenderRelayProperties.Identifier)) // don't relay ourselves
@@ -405,28 +572,27 @@ public class Source
         else
           ObsProperties.obs_property_list_add_string(peerDiscoveryAvailableSocketFeedsList, (sbyte*)noFeedsListItem, (sbyte*)noFeedsListItem);
 
-        // was a pipe peer previously configured that wasn't discovered anymore this time?
+        // Keep unavailable selections visible.
         if (!foundExactPreviousPipePeer && !string.IsNullOrEmpty(previousPipeFeedsListSelectionValue) && (previousPipeFeedsListSelectionValue != Module.ObsTextString("PeerDiscoveryNoFeedsFoundText")) && (previousPipeFeedsListSelectionValue != Module.ObsTextString("PeerDiscoveryNoFeedSelectedText")))
         {
-          // then make this transparent by adding this as a disabled list item
-          Module.Log($"Peer Discovery: previously selected feed \"{previousPipeFeedsListSelectionName}\" not found anymore.", ObsLogLevel.Warning);
+          if (Volatile.Read(ref _refreshedAt) != 0)
+            Module.Log($"Peer Discovery: previously selected feed \"{previousPipeFeedsListSelectionName}\" not found anymore.", ObsLogLevel.Warning);
           fixed (byte* listItemName = Encoding.UTF8.GetBytes(previousPipeFeedsListSelectionName), listItemValue = Encoding.UTF8.GetBytes(previousPipeFeedsListSelectionValue))
             ObsProperties.obs_property_list_insert_string(peerDiscoveryAvailablePipeFeedsList, 1, (sbyte*)listItemName, (sbyte*)listItemValue);
           ObsProperties.obs_property_list_item_disable(peerDiscoveryAvailablePipeFeedsList, 1, Convert.ToByte(true));
         }
 
-        // was a socket peer previously configured that wasn't discovered anymore this time?
-        if (!foundExactPreviousSocketPeer && !string.IsNullOrEmpty(previousSocketFeedsListSelectionValue) && (previousSocketFeedsListSelectionValue != Module.ObsTextString("PeerDiscoveryNoFeedsFoundText")) && (previousSocketFeedsListSelectionValue != Module.ObsTextString("PeerDiscoveryNoFeedSelectedText")))
+        if (!foundExactPreviousSocketPeer && matchingSockets != 1 && !string.IsNullOrEmpty(previousSocketFeedsListSelectionValue) && (previousSocketFeedsListSelectionValue != Module.ObsTextString("PeerDiscoveryNoFeedsFoundText")) && (previousSocketFeedsListSelectionValue != Module.ObsTextString("PeerDiscoveryNoFeedSelectedText")))
         {
-          // then make this transparent by adding this as a disabled list item
-          Module.Log($"Peer Discovery: previously selected feed \"{previousSocketFeedsListSelectionName}\" not found anymore.", ObsLogLevel.Warning);
+          if (Volatile.Read(ref _refreshedAt) != 0)
+            Module.Log($"Peer Discovery: previously selected feed \"{previousSocketFeedsListSelectionName}\" not found anymore.", ObsLogLevel.Warning);
           fixed (byte* listItemName = Encoding.UTF8.GetBytes(previousSocketFeedsListSelectionName), listItemValue = Encoding.UTF8.GetBytes(previousSocketFeedsListSelectionValue))
             ObsProperties.obs_property_list_insert_string(peerDiscoveryAvailableSocketFeedsList, 1, (sbyte*)listItemName, (sbyte*)listItemValue);
           ObsProperties.obs_property_list_item_disable(peerDiscoveryAvailableSocketFeedsList, 1, Convert.ToByte(true));
         }
 
         // did we find a selection that matches the previous one, but with changed IP and/or port?
-        if (foundSocketPeers && (newSocketFeedsListSelectionValue != "") && (newSocketFeedsListSelectionValue != previousSocketFeedsListSelectionValue))
+        if (matchingSockets == 1 && (newSocketFeedsListSelectionValue != previousSocketFeedsListSelectionValue))
         {
           if (useManualConnectionSettings)
           {
@@ -512,8 +678,8 @@ public class Source
   {
     // Module.Log("filter_video called with timestamp " + frame->timestamp, ObsLogLevel.Debug);
     var filterContext = (FilterContext*)data;
-    if (filterContext->SourceId > 0)
-      _sourceList[filterContext->SourceId].CurrentVideoTimestamp = frame->timestamp;
+    if (_sourceList.TryGetValue(filterContext->SourceId, out var parent))
+      parent.CurrentVideoTimestamp = frame->timestamp;
     return frame;
   }
 
@@ -522,8 +688,8 @@ public class Source
   {
     // Module.Log("filter_audio called with timestamp " + frame->timestamp, ObsLogLevel.Debug);
     var filterContext = (FilterContext*)data;
-    if (filterContext->SourceId > 0)
-      _sourceList[filterContext->SourceId].CurrentAudioTimestamp = frame->timestamp;
+    if (_sourceList.TryGetValue(filterContext->SourceId, out var parent))
+      parent.CurrentAudioTimestamp = frame->timestamp;
     return frame;
   }
 
@@ -537,7 +703,7 @@ public class Source
       // identify and remember the parent source (obs_filter_get_parent is only valid during specific callbacks, so we need to do this here)
       var parentSource = Obs.obs_filter_get_parent(filterContext->FilterSource);
       if (parentSource != null)
-        filterContext->SourceId = ((Context*)GetSource(parentSource).ContextPointer)->SourceId;
+        filterContext->SourceId = GetSourceId(parentSource);
     }
   }
 
@@ -550,12 +716,12 @@ public class Source
     {
       var parentSource = Obs.obs_filter_get_parent(filterContext->FilterSource);
       if (parentSource != null)
-        filterContext->SourceId = ((Context*)GetSource(parentSource).ContextPointer)->SourceId;
+        filterContext->SourceId = GetSourceId(parentSource);
     }
-    if (filterContext->SourceId > 0)
+    if (_sourceList.TryGetValue(filterContext->SourceId, out var parent))
     {
-      _sourceList[filterContext->SourceId].CurrentVideoTimestamp = 0;
-      _sourceList[filterContext->SourceId].CurrentAudioTimestamp = 0;
+      parent.CurrentVideoTimestamp = 0;
+      parent.CurrentAudioTimestamp = 0;
       filterContext->SourceId = 0;
     }
   }
@@ -585,11 +751,15 @@ public class Source
     context->TimestampFilterAdded = false;
     context->ReceiveDelay = -1;
     context->RenderDelay = -1;
-    context->SourceId = ++_sourceCount;
+    context->SourceId = Interlocked.Increment(ref _sourceCount);
     context->RelayState = obs_media_state.OBS_MEDIA_STATE_STOPPED;
-    var thisSource = new Source();
+    var thisSource = new Source
+    {
+      ContextPointer = (IntPtr)context,
+      _source = (IntPtr)source,
+      _settings = (IntPtr)settings
+    };
     _sourceList.TryAdd(context->SourceId, thisSource);
-    thisSource.ContextPointer = (IntPtr)context;
     thisSource.IsRelay = true;
     thisSource.BeamReceiver = new(true);
     thisSource.BeamReceiver.SenderRelayProperties.Settings = settings;
@@ -677,8 +847,7 @@ public class Source
     fixed (byte* propertyEnableId = "enable"u8)
       ObsData.obs_data_set_bool(context->Settings, (sbyte*)propertyEnableId, Convert.ToByte((context->RelayState == obs_media_state.OBS_MEDIA_STATE_PLAYING)));
     var thisSource = GetSource(data);
-    if (thisSource.BeamReceiver.IsConnected)
-      thisSource.BeamReceiver.Disconnect();
+    thisSource.BeamReceiver.Disconnect();
   }
 
   [UnmanagedCallersOnly(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
@@ -731,11 +900,15 @@ public class Source
     context->TimestampFilterAdded = false;
     context->ReceiveDelay = -1;
     context->RenderDelay = -1;
-    context->SourceId = ++_sourceCount;
+    context->SourceId = Interlocked.Increment(ref _sourceCount);
     context->RelayState = obs_media_state.OBS_MEDIA_STATE_NONE;
-    var thisSource = new Source();
+    var thisSource = new Source
+    {
+      ContextPointer = (IntPtr)context,
+      _source = (IntPtr)source,
+      _settings = (IntPtr)settings
+    };
     _sourceList.TryAdd(context->SourceId, thisSource);
-    thisSource.ContextPointer = (IntPtr)context;
     thisSource.BeamReceiver.VideoFrameReceived += thisSource.VideoFrameReceivedEventHandler;
     thisSource.BeamReceiver.AudioFrameReceived += thisSource.AudioFrameReceivedEventHandler;
     thisSource.BeamReceiver.Disconnected += thisSource.DisconnectedEventHandler;
@@ -747,6 +920,15 @@ public class Source
   {
     Module.Log("source_destroy called", ObsLogLevel.Debug);
     var thisSource = GetSource(data);
+    lock (thisSource._connectionLock)
+    {
+      thisSource._destroyed = true;
+      thisSource.CancelReconnect();
+    }
+    lock (thisSource._discoveryLock)
+    {
+      thisSource._refreshCancellation?.Cancel();
+    }
     thisSource.BeamReceiver.Disconnect();
     thisSource.BeamReceiver.Disconnected -= thisSource.DisconnectedEventHandler;
     if (!thisSource.IsRelay)
@@ -759,6 +941,7 @@ public class Source
     ObsBmem.bfree(context->Audio);
     if (context->TimestampFilterAdded) // if it was created by us during this session it needs to be released by us to prevent a memory in the log on exit - otherwise if it was already there from last session OBS will take care of that (and then releasing it here could even cause a crash)
       Obs.obs_source_release(context->TimestampFilter);
+    _sourceList.TryRemove(context->SourceId, out _);
     Marshal.FreeCoTaskMem((IntPtr)context);
     Module.Log("source_destroy finished", ObsLogLevel.Debug);
   }
@@ -820,6 +1003,8 @@ public class Source
   public static unsafe obs_properties* source_get_properties(void* data)
   {
     Module.Log("source_get_properties called", ObsLogLevel.Debug);
+    if (data == null)
+      return ObsProperties.obs_properties_create();
 
     var thisSource = GetSource(data);
 
@@ -971,8 +1156,29 @@ public class Source
       var peerDiscoveryIdentifierConflictWarning = ObsProperties.obs_properties_add_text(properties, (sbyte*)propertyPeerDiscoveryIdentifierConflictWarningid, (sbyte*)propertyPeerDiscoveryIdentifierConflictWarningText, obs_text_type.OBS_TEXT_INFO);
       ObsProperties.obs_property_text_set_info_type(peerDiscoveryIdentifierConflictWarning, obs_text_info_type.OBS_TEXT_INFO_WARNING);
 
-      // start peer discovery in the background while continuing to add properties elements
-      var discoveryTask = Task.Run(() => thisSource.DiscoverFeeds(peerDiscoveryAvailablePipeFeedsList, peerDiscoveryAvailableSocketFeedsList, peerDiscoveryIdentifierConflictWarning));
+      fixed (byte* refreshId = "refresh_feeds"u8,
+        refreshCaption = Module.ObsText("PeerDiscoveryRefreshCaption"),
+        refreshText = Module.ObsText("PeerDiscoveryRefreshText"),
+        unicastId = "discovery_unicast"u8,
+        unicastCaption = Module.ObsText("PeerDiscoveryUnicastCaption"),
+        unicastText = Module.ObsText("PeerDiscoveryUnicastText"),
+        addressId = "discovery_address"u8,
+        addressCaption = Module.ObsText("PeerDiscoveryAddressCaption"),
+        addressText = Module.ObsText("PeerDiscoveryAddressText"))
+      {
+        var unicast = ObsProperties.obs_properties_add_bool(properties, (sbyte*)unicastId, (sbyte*)unicastCaption);
+        ObsProperties.obs_property_set_long_description(unicast, (sbyte*)unicastText);
+        ObsProperties.obs_property_set_modified_callback(unicast, &UnicastChanged);
+        var address = ObsProperties.obs_properties_add_text(properties, (sbyte*)addressId, (sbyte*)addressCaption, obs_text_type.OBS_TEXT_DEFAULT);
+        ObsProperties.obs_property_set_long_description(address, (sbyte*)addressText);
+        #if OBS32
+        var refresh = ObsProperties.obs_properties_add_button(properties, (sbyte*)refreshId, (sbyte*)refreshCaption, &RefreshFeedsClicked);
+#else
+        var refresh = ObsProperties.obs_properties_add_button2(properties, (sbyte*)refreshId, (sbyte*)refreshCaption, &RefreshFeedsClicked, data);
+#endif
+        ObsProperties.obs_property_set_long_description(refresh, (sbyte*)refreshText);
+      }
+      thisSource.PopulateFeeds(peerDiscoveryAvailablePipeFeedsList, peerDiscoveryAvailableSocketFeedsList, peerDiscoveryIdentifierConflictWarning);
 
       // network interface selection
       var networkInterfacesListProperty = ObsProperties.obs_properties_add_list(properties, (thisSource.IsRelay ? (sbyte*)propertyRelayNetworkInterfaceListId : (sbyte*)propertyNetworkInterfaceListId), (sbyte*)propertyNetworkInterfaceListCaption, obs_combo_type.OBS_COMBO_TYPE_LIST, obs_combo_format.OBS_COMBO_FORMAT_STRING);
@@ -1018,8 +1224,6 @@ public class Source
       // target socket port
       ObsProperties.obs_property_set_long_description(ObsProperties.obs_properties_add_int(properties, (sbyte*)propertyTargetPortId, (sbyte*)propertyTargetPortCaption, 1024, 65535, 1), (sbyte*)propertyTargetPortText);
 
-      discoveryTask.Wait();
-
       // add relay source properties within its own group
       if (thisSource.IsRelay)
       {
@@ -1064,8 +1268,7 @@ public class Source
     fixed (byte* propertyEnableId = "enable"u8)
     {
       var thisSource = GetSource(data);
-      if (thisSource.BeamReceiver.IsConnected)
-        thisSource.BeamReceiver.Disconnect();
+      thisSource.BeamReceiver.Disconnect();
       if ((thisSource.IsRelay && Convert.ToBoolean(ObsData.obs_data_get_bool(settings, (sbyte*)propertyEnableId))) || // relay sources are controlled by the relay enable checkbox
          (!thisSource.IsRelay && Convert.ToBoolean(Obs.obs_source_showing(((Context*)data)->Source)))) // receiver sources are controlled by the visibility of the source
         thisSource.Connect();
@@ -1383,6 +1586,7 @@ public class Source
   private static unsafe void ConnectionTypeChanged(bool connectionTypePipe, bool useManualConnectionSettings, bool isRelay, obs_properties* properties)
   {
     fixed (byte*
+      unicastId = "discovery_unicast"u8, addressId = "discovery_address"u8,
       propertyTargetHostId = "host"u8,
       propertyTargetPipeNameId = "pipe_name"u8,
       propertyTargetPortId = "port"u8,
@@ -1398,50 +1602,111 @@ public class Source
       ObsProperties.obs_property_set_visible(ObsProperties.obs_properties_get(properties, (sbyte*)propertyTargetPortId), Convert.ToByte(!connectionTypePipe && useManualConnectionSettings));
       ObsProperties.obs_property_set_visible(ObsProperties.obs_properties_get(properties, (sbyte*)propertyPeerDiscoveryAvailablePipeFeedsId), Convert.ToByte(connectionTypePipe));
       ObsProperties.obs_property_set_visible(ObsProperties.obs_properties_get(properties, (sbyte*)propertyPeerDiscoveryAvailableSocketFeedsId), Convert.ToByte(!connectionTypePipe));
+      ObsProperties.obs_property_set_visible(ObsProperties.obs_properties_get(properties, (sbyte*)unicastId), Convert.ToByte(!connectionTypePipe));
+      ObsProperties.obs_property_set_visible(ObsProperties.obs_properties_get(properties, (sbyte*)addressId), Convert.ToByte(!connectionTypePipe));
       Module.Log("Connection type changed to: " + (connectionTypePipe ? "pipe" : "socket"), ObsLogLevel.Debug);
     }
   }
 
-  private unsafe void DisconnectedEventHandler(object? sender, EventArgs e)
+  readonly Lock _connectionLock = new();
+  CancellationTokenSource? _reconnectCancellation;
+
+  private void CancelReconnect()
   {
-    var context = (Context*)ContextPointer;
+    _reconnectCancellation?.Cancel();
+    _reconnectCancellation = null;
+  }
 
+  private unsafe bool CanReconnect(Context* context)
+  {
     if (!IsRelay)
-    {
-      // reset video output
-      Obs.obs_source_output_video(context->Source, null);
-      context->Video->format = video_format.VIDEO_FORMAT_NONE; // make sure the source is reinitialized on the next frame
-      context->ReceiveDelay = -1;
-      context->RenderDelay = -1;
+      return Convert.ToBoolean(Obs.obs_source_showing(context->Source));
 
-      if (Convert.ToBoolean(Obs.obs_source_showing(context->Source))) // auto-reconnect if the source is visible
+    fixed (byte* propertyEnableId = "enable"u8)
+      return Convert.ToBoolean(ObsData.obs_data_get_bool(context->Settings, (sbyte*)propertyEnableId));
+  }
+
+  private unsafe void DisconnectedEventHandler(int version)
+  {
+    lock (_connectionLock)
+    {
+      if (_destroyed || version != BeamReceiver.ConnectionVersion || BeamReceiver.IsConnected)
+        return;
+
+      CancelReconnect();
+      var weak = Obs.obs_source_get_weak_source((obs_source*)_source);
+      if (weak == null)
+        return;
+
+      // Only the weak reference crosses the reconnect delay.
+      try
       {
-        Task.Delay(1000).ContinueWith(_ =>
+        var source = Obs.obs_weak_source_get_source(weak);
+        if (source == null)
+          return;
+        try
         {
-          if (Convert.ToBoolean(Obs.obs_source_showing(context->Source))) // some time has passed, check again whether the source is still visible
-            Connect(); // reconnect
-        });
+          var context = (Context*)ContextPointer;
+          if (!IsRelay)
+          {
+            Obs.obs_source_output_video(source, null);
+            context->Video->format = video_format.VIDEO_FORMAT_NONE;
+            context->ReceiveDelay = -1;
+            context->RenderDelay = -1;
+          }
+          if (version == BeamReceiver.ConnectionVersion && CanReconnect(context))
+          {
+            _reconnectCancellation = new CancellationTokenSource();
+            _ = ReconnectAsync((IntPtr)weak, _reconnectCancellation);
+            weak = null;
+          }
+        }
+        finally { Obs.obs_source_release(source); }
+      }
+      finally
+      {
+        if (weak != null)
+          Obs.obs_weak_source_release(weak);
       }
     }
-    else
+  }
+
+  private async Task ReconnectAsync(IntPtr weak, CancellationTokenSource cancellation)
+  {
+    try
     {
-      fixed (byte* propertyEnableId = "enable"u8)
+      await Task.Delay(1000, cancellation.Token).ConfigureAwait(false);
+      unsafe
       {
-        if (Convert.ToBoolean(ObsData.obs_data_get_bool(context->Settings, (sbyte*)propertyEnableId))) // relay sources are controlled by the relay enable checkbox
+        var source = Obs.obs_weak_source_get_source((obs_weak_source*)weak);
+        if (source == null)
+          return;
+        try
         {
-          Task.Delay(1000).ContinueWith(_ =>
+          lock (_connectionLock)
           {
-            fixed (byte* propertyEnable2Id = "enable"u8)
-            {
-              if (Convert.ToBoolean(ObsData.obs_data_get_bool(context->Settings, (sbyte*)propertyEnable2Id))) // some time has passed, check again whether the setting is still enabled
-              {
-                RelayEnabledTime = DateTime.UtcNow;
-                Connect(); // reconnect
-              }
-            }
-          });
+            if (_destroyed || cancellation != _reconnectCancellation || BeamReceiver.IsConnected || !CanReconnect((Context*)ContextPointer))
+              return;
+
+            if (IsRelay)
+              RelayEnabledTime = DateTime.UtcNow;
+            _reconnectCancellation = null;
+            Connect();
+          }
         }
+        finally { Obs.obs_source_release(source); }
       }
+    }
+    catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { }
+    finally
+    {
+      lock (_connectionLock)
+      {
+        if (cancellation == _reconnectCancellation)
+          _reconnectCancellation = null;
+      }
+      cancellation.Dispose();
+      unsafe { Obs.obs_weak_source_release((obs_weak_source*)weak); }
     }
   }
 

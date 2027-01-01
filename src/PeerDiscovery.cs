@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: © 2023-2024 YorVeX, https://github.com/YorVeX
+// SPDX-FileCopyrightText: © 2023-2026 YorVeX, https://github.com/YorVeX
 // SPDX-License-Identifier: MIT
 
 /*
@@ -16,7 +16,6 @@
   - sender on system with multiple interfaces announces all services
 */
 
-using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
@@ -27,7 +26,7 @@ public partial class PeerDiscovery
 {
 
 #if WINDOWS
-  const int SIO_UDP_CONNRESET = -1744830452;
+  const int UdpConnectionReset = -1744830452;
 #endif
 
   public enum ConnectionTypes
@@ -134,9 +133,10 @@ public partial class PeerDiscovery
 
     public int CompareTo(Peer other)
     {
-      if (ConnectionType == ConnectionTypes.Socket)
-        return SocketListItemName.CompareTo(other.SocketListItemName);
-      return PipeListItemName.CompareTo(other.PipeListItemName);
+      if (ConnectionType != other.ConnectionType)
+        return ConnectionType.CompareTo(other.ConnectionType);
+      int order = string.CompareOrdinal(SocketListItemName, other.SocketListItemName);
+      return order != 0 ? order : string.CompareOrdinal(InterfaceId, other.InterfaceId);
     }
 
     public static bool operator ==(Peer left, Peer right)
@@ -157,249 +157,285 @@ public partial class PeerDiscovery
   public const string StringSeparator = "｜";
   public const string StringSeparatorReplacement = "|";
 
-  CancellationTokenSource _cancellationSource = new();
-  Peer _serverPeer;
-  bool _udpIsListening;
-  IPAddress _serviceAddress = IPAddress.Any;
+  static readonly IPAddress _group = IPAddress.Parse(MulticastGroupAddress);
+  static readonly byte[] _query = Encoding.UTF8.GetBytes(MulticastPrefix + StringSeparator + "Discover");
+  static readonly Lock _serverLock = new();
+  static readonly Dictionary<PeerDiscovery, Peer> _services = [];
+  static CancellationTokenSource? _listenerCancellation;
+  static Task _listener = Task.CompletedTask;
+  static bool _stopping;
 
   public void StartServer(IPAddress serviceAddress, int servicePort, Beam.SenderTypes serviceType, string serviceIdentifier)
   {
-    _serviceAddress = serviceAddress;
-    if (_udpIsListening)
-      StopServer();
-    _serverPeer.IP = _serviceAddress.ToString();
-    _serverPeer.Port = servicePort;
-    _serverPeer.SenderType = serviceType;
-    _serverPeer.ConnectionType = ConnectionTypes.Socket;
-    _serverPeer.Identifier = serviceIdentifier;
-
-    if (!_cancellationSource.TryReset())
+    Register(new Peer
     {
-      _cancellationSource.Dispose();
-      _cancellationSource = new CancellationTokenSource();
-    }
-    Module.Log($"Peer Discovery server: Starting for {serviceType} \"{serviceIdentifier}\" on {IPAddress.Loopback}:{servicePort}...", ObsLogLevel.Info);
-    Task.Run(() => UdpServerReceiveLoop(IPAddress.Loopback), _cancellationSource.Token);
-    foreach (var multicastAddress in NetworkInterfaces.MulticastInterfaceIps)
-    {
-      Module.Log($"Peer Discovery server: Starting for {serviceType} \"{serviceIdentifier}\" on {multicastAddress}:{servicePort}...", ObsLogLevel.Info);
-      Task.Run(() => UdpServerReceiveLoop(multicastAddress), _cancellationSource.Token);
-    }
-    _udpIsListening = true;
+      IP = serviceAddress.ToString(),
+      Port = servicePort,
+      SenderType = serviceType,
+      ConnectionType = ConnectionTypes.Socket,
+      Identifier = serviceIdentifier
+    });
   }
 
   public void StartServer(Beam.SenderTypes serviceType, string serviceIdentifier)
   {
-    _serviceAddress = IPAddress.Loopback;
-    if (_udpIsListening)
-      StopServer();
-    Module.Log($"Peer Discovery server: Starting for {serviceType} \"{serviceIdentifier}\" on {_serviceAddress}...", ObsLogLevel.Info);
-    _serverPeer.IP = serviceIdentifier;
-    _serverPeer.Port = 0;
-    _serverPeer.SenderType = serviceType;
-    _serverPeer.ConnectionType = ConnectionTypes.Pipe;
-    _serverPeer.Identifier = serviceIdentifier;
-
-    if (!_cancellationSource.TryReset())
+    Register(new Peer
     {
-      _cancellationSource.Dispose();
-      _cancellationSource = new CancellationTokenSource();
+      IP = IPAddress.Loopback.ToString(),
+      SenderType = serviceType,
+      ConnectionType = ConnectionTypes.Pipe,
+      Identifier = serviceIdentifier
+    });
+  }
+
+  private void Register(Peer service)
+  {
+    lock (_serverLock)
+    {
+      if (_stopping)
+        return;
+      if (_services.Count == 0)
+        NetworkInterfaces.Changed += RestartListener;
+      _services[this] = service;
+      if (_listenerCancellation == null)
+        RestartListener();
     }
-    Task.Run(() => UdpServerReceiveLoop(_serviceAddress), _cancellationSource.Token);
-    _udpIsListening = true;
   }
 
   public void StopServer()
   {
-    if (!_udpIsListening)
-      return;
-    _udpIsListening = false;
-    _cancellationSource.Cancel();
-    Module.Log("Peer Discovery server: Stopped.", ObsLogLevel.Debug);
+    lock (_serverLock)
+    {
+      if (!_services.Remove(this) || _services.Count != 0)
+        return;
+      NetworkInterfaces.Changed -= RestartListener;
+      RestartListener();
+    }
   }
 
-  async void UdpServerReceiveLoop(IPAddress bindIpAddress)
+  private static void RestartListener()
   {
-    try
+    lock (_serverLock)
     {
-      using var udpServer = new UdpClient(AddressFamily.InterNetwork);
-      if (IPAddress.IsLoopback(bindIpAddress))
-        udpServer.JoinMulticastGroup(IPAddress.Parse(MulticastGroupAddress), bindIpAddress);
-      else
-        udpServer.JoinMulticastGroup(IPAddress.Parse(MulticastGroupAddress), MulticastTtl);
-#if WINDOWS
-      udpServer.Client.IOControl((IOControlCode)SIO_UDP_CONNRESET, new byte[] { 0, 0, 0, 0 }, null); // prevent "ConnectionReset" (10054) SocketExceptions caused by clients via ICMP
-#endif
-      udpServer.Client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, 1);
-      udpServer.Client.Bind(new IPEndPoint(bindIpAddress, MulticastPort));
-      Module.Log($"Peer Discovery server at {bindIpAddress}: Started and entered receive loop for {_serverPeer.SenderType} \"{_serverPeer.Identifier}\".", ObsLogLevel.Debug);
-
-      while (!_cancellationSource.IsCancellationRequested)
+      if (_listenerCancellation == null && _services.Count == 0)
+        return;
+      var previous = _listener;
+      var cancellation = _listenerCancellation;
+      cancellation?.Cancel();
+      var next = _listenerCancellation = _services.Count == 0 ? null : new CancellationTokenSource();
+      // Only one socket owns the discovery port during interface changes.
+      _listener = Task.Run(async () =>
       {
-        var receiveResult = await udpServer.ReceiveAsync(_cancellationSource.Token);
+        await previous;
+        cancellation?.Dispose();
+        if (next != null)
+          await ListenAsync(next.Token);
+      });
+    }
+  }
 
-        string queryMessage = Encoding.UTF8.GetString(receiveResult.Buffer);
-        var queryItems = queryMessage.Split(StringSeparator, StringSplitOptions.TrimEntries);
-        Module.Log($"Peer Discovery server at {bindIpAddress}: {_serverPeer.SenderType} \"{_serverPeer.Identifier}\" received query: {queryMessage}", ObsLogLevel.Debug);
+  internal static void Shutdown()
+  {
+    Task listener;
+    lock (_serverLock)
+    {
+      _stopping = true;
+      NetworkInterfaces.Changed -= RestartListener;
+      _services.Clear();
+      RestartListener();
+      listener = _listener;
+    }
+    NetworkInterfaces.StopMonitoring();
+    listener.GetAwaiter().GetResult();
+  }
 
-        if (queryItems.Length == 2 && queryItems[0] == MulticastPrefix && queryItems[1] == "Discover")
+  private static void ConfigureSocket(Socket socket)
+  {
+#if WINDOWS
+    // Late UDP replies can trigger ICMP port-unreachable notifications.
+    socket.IOControl((IOControlCode)UdpConnectionReset, new byte[4], null);
+#endif
+  }
+
+  private static async Task ListenAsync(CancellationToken token)
+  {
+    int backoff = 500;
+    while (!token.IsCancellationRequested)
+    {
+      try
+      {
+        using var server = new UdpClient(AddressFamily.InterNetwork);
+        ConfigureSocket(server.Client);
+        server.Client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
+        server.Client.SetSocketOption(SocketOptionLevel.IP, SocketOptionName.PacketInformation, true);
+        server.Client.Bind(new IPEndPoint(IPAddress.Any, MulticastPort));
+        var addresses = NetworkInterfaces.Addresses;
+        var pending = addresses.Where(a => a.Multicast).DistinctBy(a => a.Index).ToList();
+        var buffer = new byte[256];
+        var remote = new IPEndPoint(IPAddress.Any, 0);
+        while (!token.IsCancellationRequested)
         {
-          // send a response to the original sender for every available interface
-          foreach (var unicastAddress in NetworkInterfaces.UnicastAddressesWithIds)
+          foreach (var adapter in pending.ToArray())
           {
-            // if a service is only provided on a specific interface, don't announce it via other interfaces
-            if ((_serviceAddress != IPAddress.Any) && (_serviceAddress.ToString() != unicastAddress.Item1.Address.ToString()))
-              continue;
-
-            // don't announce loopback services via non-loopback interfaces (the remote receiver would not be able to connect to it anyway)
-            if (IPAddress.IsLoopback(unicastAddress.Item1.Address) && !IPAddress.IsLoopback(bindIpAddress))
-              continue;
-
-            string multicastString = _serverPeer.ToMulticastString(unicastAddress.Item2, unicastAddress.Item1.Address.ToString());
-            Module.Log($"Peer Discovery server at {bindIpAddress}: {_serverPeer.SenderType} \"{_serverPeer.Identifier}\" announcing service: \"{_serverPeer.ToMulticastString(unicastAddress.Item2, unicastAddress.Item1.Address.ToString())}\"", ObsLogLevel.Debug);
-            var responseBytes = Encoding.UTF8.GetBytes(multicastString);
-            udpServer.Send(responseBytes, responseBytes.Length, receiveResult.RemoteEndPoint);
+            try
+            {
+              server.JoinMulticastGroup(_group, adapter.Address);
+              pending.Remove(adapter);
+              Module.Log($"Peer discovery joined {_group} on {adapter.Address}.", ObsLogLevel.Debug);
+            }
+            catch (SocketException ex)
+            {
+              Module.Log($"Peer discovery join on {adapter.Address}: {ex.SocketErrorCode} ({ex.Message})", ObsLogLevel.Warning);
+            }
           }
+          using var retry = CancellationTokenSource.CreateLinkedTokenSource(token);
+          if (pending.Count > 0)
+            retry.CancelAfter(30000);
+          try
+          {
+            while (!retry.IsCancellationRequested)
+            {
+              var packet = await server.Client.ReceiveMessageFromAsync(buffer.AsMemory(), SocketFlags.None, remote, retry.Token);
+              backoff = 500;
+              if (buffer.AsSpan(0, packet.ReceivedBytes).SequenceEqual(_query))
+                Reply(server, (IPEndPoint)packet.RemoteEndPoint, packet.PacketInformation, addresses);
+            }
+          }
+          catch (OperationCanceledException) when (retry.IsCancellationRequested) { }
+        }
+      }
+      catch (Exception ex)
+      {
+        if (token.IsCancellationRequested)
+          return;
+        var error = ex is SocketException socketError ? socketError.SocketErrorCode.ToString() : ex.GetType().Name;
+        Module.Log($"Peer discovery listener on UDP {MulticastPort}: {error} ({ex.Message}), retry in {backoff} ms.", ObsLogLevel.Warning);
+        try { await Task.Delay(backoff, token); } catch (OperationCanceledException) { return; }
+        backoff = Math.Min(30000, backoff * 2);
+      }
+    }
+  }
+
+  private static void Reply(UdpClient server, IPEndPoint remote, IPPacketInformation packet, NetworkInterfaces.InterfaceAddress[] addresses)
+  {
+    bool local = IPAddress.IsLoopback(remote.Address) && IPAddress.IsLoopback(packet.Address);
+    Peer[] services;
+    lock (_serverLock)
+      services = [.. _services.Values];
+    foreach (var adapter in addresses)
+    {
+      // LAN requests only see services reachable on the incoming interface.
+      if (!local && (IPAddress.IsLoopback(adapter.Address) ||
+          (packet.Address.Equals(_group) ? packet.Interface != adapter.Index : !packet.Address.Equals(adapter.Address))))
+        continue;
+      foreach (var service in services)
+      {
+        if (service.IP != IPAddress.Any.ToString() && service.IP != adapter.Address.ToString())
+          continue;
+        var response = Encoding.UTF8.GetBytes(service.ToMulticastString(adapter.Id, adapter.Address.ToString()));
+        try
+        {
+          server.Send(response, response.Length, remote);
+        }
+        catch (SocketException ex)
+        {
+          Module.Log($"Peer discovery reply to {remote}: {ex.SocketErrorCode} ({ex.Message})", ObsLogLevel.Warning);
         }
       }
     }
-    catch (SocketException)
-    {
-      // udpServer has been closed, stop listening
-      Module.Log($"Peer Discovery server at {bindIpAddress}: Listening stopped (socket closed).", ObsLogLevel.Info);
-    }
-    catch (OperationCanceledException)
-    {
-      Module.Log($"Peer Discovery server at {bindIpAddress}: Listening stopped (task stopped).", ObsLogLevel.Info);
-    }
-    catch (Exception ex)
-    {
-      Module.Log($"{ex.GetType().Name} in Peer Discovery server at {bindIpAddress} receive loop: {ex.Message}\n{ex.StackTrace}", ObsLogLevel.Error);
-    }
   }
 
-  public static List<Peer> Discover(Peer currentPeer = default, int waitTimeMs = 100)
+  internal static async Task<Peer[]> DiscoverAsync(IPAddress? fallback, CancellationToken token)
   {
-    Module.Log("Peer Discovery client: Starting discovery...", ObsLogLevel.Debug);
-    var peers = new ConcurrentDictionary<string, Peer>();
+    var peers = new HashSet<Peer>();
+    for (int attempt = 0; attempt < 2; attempt++)
+    {
+      if (attempt > 0)
+        await Task.Delay(Random.Shared.Next(35, 85), token);
+      token.ThrowIfCancellationRequested();
+      var requests = new List<Task<HashSet<Peer>>> { QueryAsync(IPAddress.Loopback, IPAddress.Loopback, token) };
+      foreach (var adapter in NetworkInterfaces.Addresses.Where(a => a.Multicast).DistinctBy(a => a.Index))
+        requests.Add(QueryAsync(adapter.Address, _group, token));
+      if (attempt > 0 && fallback != null && IsUnicast(fallback) && !IPAddress.IsLoopback(fallback))
+        requests.Add(QueryAsync(IPAddress.Any, fallback, token));
+      foreach (var result in await Task.WhenAll(requests))
+        peers.UnionWith(result);
+    }
+    token.ThrowIfCancellationRequested();
+    return [.. peers.Order().ThenBy(p => p.SenderVersionString, StringComparer.Ordinal)];
+  }
 
-    // prepare the discovery message
-    string message = $"{MulticastPrefix}{StringSeparator}Discover";
-    byte[] data = Encoding.UTF8.GetBytes(message);
+  private static bool IsUnicast(IPAddress address)
+  {
+    return address.AddressFamily == AddressFamily.InterNetwork && address.GetAddressBytes()[0] is > 0 and < 224;
+  }
 
-    // broadcast the discovery message
-    List<Task> sendTasks = [];
+  private static async Task<HashSet<Peer>> QueryAsync(IPAddress local, IPAddress destination, CancellationToken token)
+  {
+    var peers = new HashSet<Peer>();
     try
     {
-      CancellationTokenSource cancelAfterTimeout = new(waitTimeMs);
-      var multicastInterfaceIps = new List<IPAddress>(NetworkInterfaces.MulticastInterfaceIps)
+      using var client = new UdpClient(new IPEndPoint(local, 0));
+      ConfigureSocket(client.Client);
+      bool multicast = destination.Equals(_group);
+      if (multicast)
       {
-        IPAddress.Loopback // NetworkInterfaces.MulticastInterfaceIps doesn't include the loopback interface, so we need to add it manually
-      };
-      foreach (var multicastInterfaceIp in multicastInterfaceIps)
+        client.Client.SetSocketOption(SocketOptionLevel.IP, SocketOptionName.MulticastInterface, local.GetAddressBytes());
+        client.Client.SetSocketOption(SocketOptionLevel.IP, SocketOptionName.MulticastTimeToLive, MulticastTtl);
+      }
+      using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
+      timeout.CancelAfter(250);
+      await client.SendAsync(_query.AsMemory(), new IPEndPoint(destination, MulticastPort), timeout.Token);
+      while (!timeout.IsCancellationRequested && peers.Count < 512)
       {
-        sendTasks.Add(Task.Run(async () =>
+        var response = await client.ReceiveAsync(timeout.Token);
+        var sender = response.RemoteEndPoint;
+        if (sender.Port != MulticastPort || (!multicast && !sender.Address.Equals(destination)))
+          continue;
+        try
         {
-          using UdpClient udpClient = new(AddressFamily.InterNetwork);
-
-          // send discovery request
-          try
+          var peer = Peer.FromMulticastString(Encoding.UTF8.GetString(response.Buffer));
+          if (peer.IsEmpty || peer.InterfaceId.Length == 0 || peer.SenderType == Beam.SenderTypes.None ||
+              !Enum.IsDefined(peer.SenderType) || response.Buffer.AsSpan().Contains((byte)0) ||
+              !IPAddress.TryParse(peer.IP, out var address) || !IsUnicast(address))
+            continue;
+          bool loopback = IPAddress.IsLoopback(local) && IPAddress.IsLoopback(sender.Address);
+          if (peer.ConnectionType == ConnectionTypes.Pipe)
           {
-            udpClient.Client.Bind(new IPEndPoint(multicastInterfaceIp, 0));
-            if (IPAddress.IsLoopback(multicastInterfaceIp))
-            {
-              // The loopback interface does not support sending multicast packets on macOS/Unix (EADDRNOTAVAIL),
-              // so send the discovery request as a unicast packet directly to the loopback discovery port.
-              // The server is bound to 127.0.0.1:MulticastPort and will reply to our remote endpoint.
-              Module.Log($"Peer Discovery client: Sending unicast discovery request from {multicastInterfaceIp}", ObsLogLevel.Debug);
-              udpClient.Send(data, data.Length, IPAddress.Loopback.ToString(), MulticastPort);
-            }
-            else
-            {
-              Module.Log($"Peer Discovery client: Sending multicast discovery request from {multicastInterfaceIp}", ObsLogLevel.Debug);
-              udpClient.JoinMulticastGroup(IPAddress.Parse(MulticastGroupAddress), MulticastTtl);
-              udpClient.Send(data, data.Length, MulticastGroupAddress, MulticastPort);
-            }
+            if (loopback && IPAddress.IsLoopback(address))
+              peers.Add(peer);
           }
-          catch (Exception ex)
-          {
-            Module.Log($"Peer Discovery client: {ex.GetType().Name} while sending discovery request from {multicastInterfaceIp}: {ex.Message}", ObsLogLevel.Error);
-            if (ex.StackTrace != null)
-              Module.Log(ex.StackTrace, ObsLogLevel.Debug);
-            return;
-          }
-
-          // receive discovery responses
-          try
-          {
-            while (true)
-            {
-              var receiveResult = await udpClient.ReceiveAsync(cancelAfterTimeout.Token);
-              var responseString = Encoding.UTF8.GetString(receiveResult.Buffer);
-              Module.Log($"Peer Discovery client: Response string: {responseString}.", ObsLogLevel.Debug);
-              bool peerAdded = false;
-              try
-              {
-                Peer discoveredPeer;
-                try { discoveredPeer = Peer.FromMulticastString(responseString); } catch { continue; }
-                if (!currentPeer.IsEmpty) // searching for a specific identifier? then don't fill the list with other peers that are not interesting
-                {
-                  if (currentPeer.Identifier == discoveredPeer.Identifier && currentPeer.InterfaceId == discoveredPeer.InterfaceId && discoveredPeer.SenderVersionString == Module.ModuleVersionString)
-                  {
-                    Module.Log($"Peer Discovery client: found specific {discoveredPeer.SenderVersionString} {discoveredPeer.SenderType} peer \"{discoveredPeer.Identifier}\" at {discoveredPeer.IP}:{discoveredPeer.Port}.", ObsLogLevel.Debug);
-                    if (discoveredPeer.ConnectionType == ConnectionTypes.Socket)
-                      peerAdded = peers.TryAdd(discoveredPeer.ConnectionType + discoveredPeer.SocketUniqueIdentifier, discoveredPeer);
-                    else if (discoveredPeer.ConnectionType == ConnectionTypes.Pipe)
-                      peerAdded = peers.TryAdd(discoveredPeer.ConnectionType + discoveredPeer.Identifier, discoveredPeer); // add only this entry to the list...
-                    break; // ...and stop the loop
-                  }
-                }
-                else
-                {
-                  Module.Log($"Peer Discovery client: Adding peer: {responseString}.", ObsLogLevel.Debug);
-                  if (discoveredPeer.ConnectionType == ConnectionTypes.Socket)
-                    peerAdded = peers.TryAdd(discoveredPeer.ConnectionType + discoveredPeer.SocketUniqueIdentifier, discoveredPeer);
-                  else if (discoveredPeer.ConnectionType == ConnectionTypes.Pipe)
-                    peerAdded = peers.TryAdd(discoveredPeer.ConnectionType + discoveredPeer.Identifier, discoveredPeer); // add only this entry to the list...
-                  Module.Log($"Peer Discovery client: Peer added {peerAdded} for: {responseString}.", ObsLogLevel.Debug);
-                }
-                if (peerAdded)
-                  Module.Log($"Peer Discovery client: Found v{discoveredPeer.SenderVersionString} {discoveredPeer.SenderType} peer \"{discoveredPeer.Identifier}\" at {discoveredPeer.IP}:{discoveredPeer.Port}.", ObsLogLevel.Debug);
-              }
-              catch (Exception ex)
-              {
-                Module.Log($"Peer Discovery client: {ex.GetType().Name} while processing response \"{responseString}\" from {receiveResult.RemoteEndPoint.Address}: {ex.Message}", ObsLogLevel.Error);
-                if (ex.StackTrace != null)
-                  Module.Log(ex.StackTrace, ObsLogLevel.Debug);
-              }
-            }
-          }
-          catch (OperationCanceledException)
-          {
-            Module.Log($"Peer Discovery client: Discovery finished for network interface {multicastInterfaceIp}.", ObsLogLevel.Debug);
-            // this is the normal way to exit the loop after the timeout was reached
-          }
-          catch (Exception ex)
-          {
-            Module.Log($"Peer Discovery client: {ex.GetType().Name} while receiving discovery responses on network interface {multicastInterfaceIp}: {ex.Message}", ObsLogLevel.Error);
-            if (ex.StackTrace != null)
-              Module.Log(ex.StackTrace, ObsLogLevel.Debug);
-          }
-        }, cancelAfterTimeout.Token));
+          else if (peer.ConnectionType == ConnectionTypes.Socket && peer.Port is > 0 and <= 65535 &&
+                   (loopback || (!IPAddress.IsLoopback(address) && sender.Address.Equals(address))))
+            peers.Add(peer);
+        }
+        catch (Exception ex) when (ex is ArgumentException or FormatException or OverflowException) { }
       }
     }
-    catch (SocketException ex)
+    catch (OperationCanceledException) when (!token.IsCancellationRequested) { }
+    catch (Exception ex) when (ex is SocketException or NotSupportedException)
     {
-      Module.Log($"Peer Discovery client: {ex.GetType().Name} while sending discovery request: {ex.Message}", ObsLogLevel.Error);
-      if (ex.StackTrace != null)
-        Module.Log(ex.StackTrace, ObsLogLevel.Debug);
-      return [.. peers.Values];
+      Module.Log($"Peer discovery from {local} to {destination}: {ex.GetType().Name} ({ex.Message})", ObsLogLevel.Warning);
     }
+    return peers;
+  }
 
-    Task.WaitAll([.. sendTasks]);
-    var peersList = new List<Peer>([.. peers.Values]);
-    peersList.Sort();
-    Module.Log($"Peer Discovery client: Discovery finished for all network interfaces, found {peers.Count} peers.", ObsLogLevel.Debug);
-    return peersList;
+  internal static async Task<Peer> ResolveAsync(Peer currentPeer, IPAddress? fallback, CancellationToken token)
+  {
+    var peers = await DiscoverAsync(fallback, token);
+    var match = default(Peer);
+    int matches = 0;
+    foreach (var peer in peers)
+    {
+      if (peer.ConnectionType != currentPeer.ConnectionType || peer.SenderType != currentPeer.SenderType ||
+          peer.Identifier != currentPeer.Identifier || peer.InterfaceId != currentPeer.InterfaceId ||
+          peer.SenderVersionString != Module.ModuleVersionString)
+        continue;
+      if (peer.IP == currentPeer.IP && peer.Port == currentPeer.Port)
+        return peer;
+      matches++;
+      match = peer;
+    }
+    return matches == 1 ? match : default;
   }
 }

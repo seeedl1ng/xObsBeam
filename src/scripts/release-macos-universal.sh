@@ -11,10 +11,8 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 SRC_DIR="$(dirname "$SCRIPT_DIR")"
 source "$SCRIPT_DIR/native-codecs.sh"
+macos_project
 OUTPUT_DIR="$SRC_DIR/publish"
-PLUGIN_NAME="xObsBeam"
-# xObsBeam uses <VersionPrefix> in the csproj (not <AssemblyVersion> like the reference project)
-VERSION=$(grep -o '<VersionPrefix>[^<]*' "$SRC_DIR/xObsBeam.csproj" | sed 's/<VersionPrefix>//')
 
 STAGING_ROOT="$SRC_DIR/release/macos-universal/staging"
 RELEASE_DIR="$SRC_DIR/release/macos-universal"
@@ -51,7 +49,7 @@ rm -rf "$BUNDLE_DIR"
 mkdir -p "$BUNDLE_DIR/Contents/MacOS"
 mkdir -p "$BUNDLE_DIR/Contents/Resources/locale"
 
-# Copy the binary (strip .dylib extension for macOS bundle loader)
+# Copy the extensionless OBS bundle executable
 cp "$STAGING_ROOT/bin/$PLUGIN_NAME" "$BUNDLE_DIR/Contents/MacOS/$PLUGIN_NAME"
 
 # Copy the bundled native libraries next to the plugin binary
@@ -59,10 +57,9 @@ while IFS= read -r relative; do
   cp "$STAGING_ROOT/bin/${relative##*/}" "$BUNDLE_DIR/Contents/MacOS/"
 done <<< "$native_paths"
 
-# Copy locale files
-if [ -d "$STAGING_ROOT/data/locale" ]; then
-  cp "$STAGING_ROOT/data/locale/"*.ini "$BUNDLE_DIR/Contents/Resources/locale/"
-fi
+# Require the default locale as well as the module.
+test -s "$STAGING_ROOT/data/locale/en-US.ini"
+cp "$STAGING_ROOT/data/locale/"*.ini "$BUNDLE_DIR/Contents/Resources/locale/"
 
 # Copy Info.plist from staging into the bundle
 cp "$STAGING_ROOT/Info.plist" "$BUNDLE_DIR/Contents/Info.plist"
@@ -85,27 +82,11 @@ echo "Plugin bundle created: $BUNDLE_DIR"
 # Validate the bundle
 echo ""
 echo "Validating plugin bundle..."
-if [ -f "$BUNDLE_DIR/Contents/Info.plist" ]; then
-  echo "  ✓ Info.plist found"
-else
-  echo "  ✗ Info.plist missing!"
-  exit 1
-fi
-if [ -f "$BUNDLE_DIR/Contents/MacOS/$PLUGIN_NAME" ]; then
-  echo "  ✓ Plugin binary found"
-  lipo -info "$BUNDLE_DIR/Contents/MacOS/$PLUGIN_NAME" 2>/dev/null || echo "    (lipo info not available)"
-else
-  echo "  ✗ Plugin binary missing!"
-  exit 1
-fi
+plutil -lint "$BUNDLE_DIR/Contents/Info.plist"
+validate_macos_binary "$BUNDLE_DIR/Contents/MacOS/$PLUGIN_NAME" "x86_64 arm64" "$MACOS_PLUGIN_MIN_VERSION"
 while IFS= read -r relative; do
   validate_macos_binary "$BUNDLE_DIR/Contents/MacOS/${relative##*/}" "x86_64 arm64"
 done <<< "$native_paths"
-if [ -d "$BUNDLE_DIR/Contents/Resources/locale" ] && [ "$(ls -A "$BUNDLE_DIR/Contents/Resources/locale/" 2>/dev/null)" ]; then
-  echo "  ✓ Locale files found"
-else
-  echo "  ⚠ Warning: No locale files found in Contents/Resources/locale/"
-fi
 
 echo ""
 echo "Plugin bundle structure:"
@@ -115,17 +96,8 @@ find "$BUNDLE_DIR" -type f | sort
 echo ""
 echo "[2/4] Creating .tar.xz archive..."
 
-# Create a temp directory with the plugin bundle wrapped in a PLUGIN_NAME folder
-TAR_TEMP_DIR="$OUTPUT_DIR/macos-universal/_tar_temp"
-rm -rf "$TAR_TEMP_DIR"
-mkdir -p "$TAR_TEMP_DIR/$PLUGIN_NAME"
-
-cp -R "$BUNDLE_DIR" "$TAR_TEMP_DIR/$PLUGIN_NAME/"
-
-cd "$TAR_TEMP_DIR"
-tar -cJf "$RELEASE_DIR/$PACKAGE_NAME.tar.xz" "$PLUGIN_NAME/"
-rm -rf "$TAR_TEMP_DIR"
-cd "$SRC_DIR"
+# Extract directly into the OBS plugins directory, just like local deployment.
+COPYFILE_DISABLE=1 tar -cJf "$RELEASE_DIR/$PACKAGE_NAME.tar.xz" -C "$RELEASE_DIR" "$PLUGIN_NAME.plugin"
 
 echo "Created: $RELEASE_DIR/$PACKAGE_NAME.tar.xz"
 ls -lh "$RELEASE_DIR/$PACKAGE_NAME.tar.xz"
@@ -151,6 +123,7 @@ if command -v pkgbuild &>/dev/null; then
   cat > "$PKG_SCRIPTS_DIR/postinstall" << POSTINSTALLEOF
 #!/bin/bash
 # Postinstall script for $PLUGIN_NAME
+set -e
 # Copies the plugin bundle to the user's home directory
 # (pkgbuild's --install-location cannot expand \$HOME or ~)
 
@@ -162,7 +135,7 @@ if [ -z "\$CONSOLE_USER" ]; then
   CONSOLE_USER=\$(echo "show State:/Users/ConsoleUser" | scutil | awk '/Name :/ { print \$3 }' 2>/dev/null || echo "")
 fi
 
-if [ -n "\$CONSOLE_USER" ]; then
+if [ -n "\$CONSOLE_USER" ] && [ "\$CONSOLE_USER" != root ]; then
   USER_HOME="/Users/\$CONSOLE_USER"
   PLUGIN_DEST="\$USER_HOME/Library/Application Support/obs-studio/plugins"
   mkdir -p "\$PLUGIN_DEST"
@@ -170,7 +143,7 @@ if [ -n "\$CONSOLE_USER" ]; then
   chown -R "\$CONSOLE_USER:staff" "\$PLUGIN_DEST/\$PLUGIN_NAME.plugin"
   echo "Installed \$PLUGIN_NAME.plugin to \$PLUGIN_DEST"
 else
-  echo "WARNING: Could not determine console user. Plugin may not be installed correctly."
+  echo "Could not determine console user." >&2
   exit 1
 fi
 exit 0
@@ -182,7 +155,7 @@ POSTINSTALLEOF
     --root "$PKG_ROOT_DIR" \
     --scripts "$PKG_SCRIPTS_DIR" \
     --install-location "/tmp/$PLUGIN_NAME-installer" \
-    --identifier "com.yorvex.xobsbeam" \
+    --identifier "$BUNDLE_ID" \
     --version "$VERSION" \
     "$RELEASE_DIR/$PACKAGE_NAME.pkg"
 
@@ -202,7 +175,7 @@ else
   echo "WARNING: pkgbuild not found. Skipping .pkg creation."
 fi
 
-# 5. Create uninstaller .pkg (separate identifier so postinstall can forget the installer receipt cleanly)
+# 4. Create uninstaller .pkg (separate identifier so postinstall can forget the installer receipt cleanly)
 echo ""
 echo "[4/4] Creating uninstaller .pkg..."
 if command -v pkgbuild &>/dev/null; then
@@ -211,7 +184,7 @@ if command -v pkgbuild &>/dev/null; then
   rm -rf "$UNINSTALLER_DIR"
   mkdir -p "$UNINSTALLER_SCRIPTS_DIR"
 
-  INSTALLER_IDENTIFIER="com.yorvex.xobsbeam"
+  INSTALLER_IDENTIFIER="$BUNDLE_ID"
   UNINSTALLER_IDENTIFIER="${INSTALLER_IDENTIFIER}.uninstaller"
 
   # Write the postinstall script that removes files then forgets the receipts
@@ -230,17 +203,17 @@ if [ -z "\$CONSOLE_USER" ]; then
   CONSOLE_USER=\$(echo "show State:/Users/ConsoleUser" | scutil | awk '/Name :/ { print \$3 }' 2>/dev/null || echo "")
 fi
 
-if [ -n "\$CONSOLE_USER" ]; then
-  OBS_PLUGINS_DIR="/Users/\$CONSOLE_USER/Library/Application Support/obs-studio/plugins"
-else
-  OBS_PLUGINS_DIR="\$HOME/Library/Application Support/obs-studio/plugins"
+if [ -z "\$CONSOLE_USER" ] || [ "\$CONSOLE_USER" = root ]; then
+  echo "Could not determine console user." >&2
+  exit 1
 fi
+OBS_PLUGINS_DIR="/Users/\$CONSOLE_USER/Library/Application Support/obs-studio/plugins"
 
 echo "Uninstalling \$PLUGIN_NAME..."
 
 # Remove the .plugin bundle
 if [ -d "\$OBS_PLUGINS_DIR/\$PLUGIN_NAME.plugin" ]; then
-  rm -rf "\$OBS_PLUGINS_DIR/\$PLUGIN_NAME.plugin"
+  rm -rf "\$OBS_PLUGINS_DIR/\$PLUGIN_NAME.plugin" || exit 1
   echo "  Removed \$OBS_PLUGINS_DIR/\$PLUGIN_NAME.plugin"
 fi
 
@@ -252,7 +225,7 @@ fi
 
 # Schedule our own receipt to be forgotten in the background after the
 # installer framework finishes writing it
-(sleep 3; pkgutil --forget "\$UNINSTALLER_IDENTIFIER" 2>/dev/null; rm -f /tmp/\$PLUGIN_NAME-uninstaller-\$\$) &
+(sleep 3; pkgutil --forget "\$UNINSTALLER_IDENTIFIER" 2>/dev/null) &
 SCHEDULED_PID=\$!
 echo "  Scheduled cleanup (PID \$SCHEDULED_PID)"
 
@@ -265,11 +238,10 @@ UNINSTALLEOF
   UNINSTALLER_PKG_NAME="${PLUGIN_NAME}-${VERSION}-macos-universal-uninstaller"
 
   pkgbuild \
-    --root "$UNINSTALLER_DIR" \
+    --nopayload \
     --scripts "$UNINSTALLER_SCRIPTS_DIR" \
     --identifier "$UNINSTALLER_IDENTIFIER" \
     --version "$VERSION" \
-    --install-location "/tmp/$PLUGIN_NAME-uninstaller" \
     "$RELEASE_DIR/$UNINSTALLER_PKG_NAME.pkg"
 
   rm -rf "$UNINSTALLER_DIR"
@@ -285,10 +257,7 @@ echo ""
 echo "Files in $RELEASE_DIR:"
 ls -lh "$RELEASE_DIR/"
 echo ""
-echo "The .tar.xz and installer .pkg contain:"
-echo "  $PLUGIN_NAME/"
-echo "  └── $PLUGIN_NAME.plugin/        (OBS plugin bundle, native libs in Contents/MacOS/, locale files in Contents/Resources/locale/)"
-echo ""
+echo "The archive and installer contain $PLUGIN_NAME.plugin."
 echo "The uninstaller .pkg removes the plugin bundle."
 echo ""
 echo "Prerequisite on the target machine (for JPEG compression):"

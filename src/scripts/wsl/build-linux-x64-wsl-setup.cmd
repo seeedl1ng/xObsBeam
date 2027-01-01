@@ -1,5 +1,16 @@
 @echo off
 setlocal
+rem ANSI colors for interactive terminals; set NO_COLOR to disable.
+set "GREEN="
+set "RED="
+set "YELLOW="
+set "RESET="
+if not defined NO_COLOR (
+  set "GREEN=[92m"
+  set "RED=[91m"
+  set "YELLOW=[93m"
+  set "RESET=[0m"
+)
 
 set "WSL_DISTRO=Ubuntu-22.04"
 
@@ -11,7 +22,7 @@ REM Check if the required WSL distro is available.
 wsl -d %WSL_DISTRO% echo "ok" >nul 2>nul
 if %ERRORLEVEL% NEQ 0 (
   echo.
-  echo Error: %WSL_DISTRO% is not installed.
+  echo %RED%Error: %WSL_DISTRO% is not installed.%RESET%
   echo.
   echo This script requires %WSL_DISTRO% to compile Linux binaries that are compatible with older glibc versions.
   echo.
@@ -25,10 +36,10 @@ if %ERRORLEVEL% NEQ 0 (
   pause
   exit /b 1
 )
-echo Found %WSL_DISTRO%
+echo %GREEN%Found %WSL_DISTRO%%RESET%
 echo.
 
-echo Please note: For easy accessibility this script will create a "/build-net" folder in the WSL root directory
+echo %YELLOW%Please note:%RESET% For easy accessibility this script will create a "/build-net" folder in the WSL root directory
 echo (and not in the user home) that the default WSL user has full access to.
 echo.
 echo Press any key to proceed...
@@ -38,16 +49,16 @@ cls
 
 echo Preparing build folder, installing .NET 11 SDK and necessary build dependencies...
 REM All done in one line to prevent multiple sudo password prompts:
-REM make is needed to rebuild the prebuilt native libraries (QoirLib, density) via rebuild-linux-libs.sh
-wsl -d %WSL_DISTRO% -- bash -c "sudo add-apt-repository -y ppa:dotnet/backports && sudo apt-get install -y dotnet-sdk-11.0 clang make libxml2-utils zlib1g-dev && sudo mkdir -p /build-net && sudo chown $USER:$USER /build-net"
+REM make and libxml2-utils are also needed by rebuild-linux-libs.sh.
+wsl -d %WSL_DISTRO% --exec bash -c "sudo add-apt-repository -y ppa:dotnet/backports && sudo apt-get install -y dotnet-sdk-11.0 clang make libxml2-utils zlib1g-dev && sudo mkdir -p /build-net && sudo chown $USER:$USER /build-net"
 set "SETUP_EXIT_CODE=%ERRORLEVEL%"
 
 if %SETUP_EXIT_CODE% == 0 (
   echo.
-  echo All done, other WSL based build scripts can be used now.
+  echo %GREEN%All done, other WSL based build scripts can be used now.%RESET%
 ) else (
   echo.
-  echo Something went wrong, the script ran into error %SETUP_EXIT_CODE%
+  echo %RED%Setup failed with exit code %SETUP_EXIT_CODE%.%RESET%
 )
 
 pause

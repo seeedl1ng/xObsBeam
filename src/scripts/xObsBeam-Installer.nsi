@@ -6,14 +6,11 @@ RequestExecutionLevel admin
 
 !define AUTHOR "YorVeX"
 
-; Automatically detect the name of the parent directory to use it as the app name
-!tempfile MYINCFILE
-!system 'for %I in (..\..\.) do echo !define APPNAME "%~nxI" > "${MYINCFILE}"'
-!include "${MYINCFILE}"
-!delfile "${MYINCFILE}"
+!define APPNAME "xObsBeam"
+!define REPO_ROOT "..\.."
 !define APPDISPLAYNAME "${APPNAME} OBS Plugin"
 
-; Stage the exact same validated module, codecs and locales as the manual archive.
+; Stage the exact same validated plugin files as the manual archive.
 !system 'release-win-x64.cmd' = 0
 
 ; Automatically detect the version of the library in the publish folder to use it as the app version
@@ -31,8 +28,8 @@ VIAddVersionKey "FileDescription" "${APPDISPLAYNAME}"
 ; Main install settings
 Name "${APPDISPLAYNAME} ${DISPLAY_VERSION}"
 Caption "Beam plugin for OBS Studio"
-Icon "..\..\img\${APPNAME}-Icon.ico"
-UninstallIcon "..\..\img\${APPNAME}-Icon.ico"
+Icon "${REPO_ROOT}\img\${APPNAME}-Icon.ico"
+UninstallIcon "${REPO_ROOT}\img\${APPNAME}-Icon.ico"
 OutFile "..\release\win-x64\${APPNAME}-${VERSION}-win-x64-installer.exe"
 SetCompressor lzma
 
@@ -41,7 +38,7 @@ Function .onInit
 	InitPluginsDir
 	SetOutPath "$PLUGINSDIR"
 
-	File "/oname=$PLUGINSDIR\Splash.jpg" "..\..\img\${APPNAME}-SplashScreen.jpg"
+	File "/oname=$PLUGINSDIR\Splash.jpg" "${REPO_ROOT}\img\${APPNAME}-SplashScreen.jpg"
 	; Need to download and install this plugin for this to work: https://nsis.sourceforge.io/NewAdvSplash_plug-in (the default plugins can only use BMP files)
 	newadvsplash::show 1500 500 500 0x04025C /NOCANCEL "$PLUGINSDIR\Splash.jpg"
 	Delete "$PLUGINSDIR\Splash.jpg"
@@ -54,11 +51,11 @@ FunctionEnd
 !insertmacro VersionCompare
 
 !define MUI_ABORTWARNING
-!define MUI_ICON "..\..\img\${APPNAME}-Icon.ico"
-!define MUI_UNICON "..\..\img\${APPNAME}-Icon.ico"
+!define MUI_ICON "${REPO_ROOT}\img\${APPNAME}-Icon.ico"
+!define MUI_UNICON "${REPO_ROOT}\img\${APPNAME}-Icon.ico"
 
 !insertmacro MUI_PAGE_WELCOME
-!insertmacro MUI_PAGE_LICENSE "..\..\LICENSE"
+!insertmacro MUI_PAGE_LICENSE "${REPO_ROOT}\LICENSE"
 !insertmacro MUI_PAGE_COMPONENTS
 !insertmacro MUI_PAGE_INSTFILES
 !insertmacro MUI_PAGE_FINISH
@@ -115,21 +112,13 @@ Var LEGACY_ROOT
 
 Function CleanLegacyFiles
 	${If} $LEGACY_ROOT == ""
+	${OrIf} ${FileExists} "$LEGACY_ROOT\portable_mode.txt"
+	${OrIf} ${FileExists} "$LEGACY_ROOT\portable_mode"
 		Return
 	${EndIf}
 
-	; The old 64bit directory is shared. Only remove the old installer's codec
-	; payload when both its uninstaller and Beam itself are present.
-	${If} ${FileExists} "$LEGACY_ROOT\obs-plugins\64bit\${APPNAME}.dll"
-	${AndIf} ${FileExists} "$LEGACY_ROOT\obs-plugins\uninstall-${APPNAME}-win-x64.exe"
-		Delete /REBOOTOK "$LEGACY_ROOT\obs-plugins\64bit\density.dll"
-		Delete /REBOOTOK "$LEGACY_ROOT\obs-plugins\64bit\density.pdb"
-		Delete /REBOOTOK "$LEGACY_ROOT\obs-plugins\64bit\FpngeLib.dll"
-		Delete /REBOOTOK "$LEGACY_ROOT\obs-plugins\64bit\FpngeLib.pdb"
-		Delete /REBOOTOK "$LEGACY_ROOT\obs-plugins\64bit\QoirLib.dll"
-		Delete /REBOOTOK "$LEGACY_ROOT\obs-plugins\64bit\QoirLib.pdb"
-		Delete /REBOOTOK "$LEGACY_ROOT\obs-plugins\64bit\turbojpeg.dll"
-	${EndIf}
+	; Never remove <OBS>\plugins (portable installs) or shared codec DLLs.
+	; Only remove files belonging to this plugin in the shared legacy directory.
 	Delete /REBOOTOK "$LEGACY_ROOT\obs-plugins\64bit\${APPNAME}.dll"
 	Delete /REBOOTOK "$LEGACY_ROOT\obs-plugins\64bit\${APPNAME}.pdb"
 	Delete /REBOOTOK "$LEGACY_ROOT\obs-plugins\uninstall-${APPNAME}-win-x64.exe"
@@ -143,12 +132,12 @@ Section "${APPDISPLAYNAME}" Section1
 	StrCpy $INSTDIR "${PLUGIN_DIR}"
 	Call DetectOBS
 	${IfNot} ${FileExists} "$OBS_INSTALL_DIR\bin\64bit\obs64.exe"
-		MessageBox MB_OKCANCEL|MB_ICONEXCLAMATION "OBS Studio was not found in $OBS_INSTALL_DIR. Install Beam to $INSTDIR anyway? Portable OBS installations require the manual archive." /SD IDOK IDOK +2
+		MessageBox MB_OKCANCEL|MB_ICONEXCLAMATION "OBS Studio was not found in $OBS_INSTALL_DIR. Install ${APPNAME} to $INSTDIR anyway? Portable OBS installations require the manual archive." /SD IDOK IDOK +2
 		Abort
 	${ElseIf} $OBS_VERSION != ""
 		${VersionCompare} "33.0" "$OBS_VERSION" $R0
 		${If} $R0 == 1
-			MessageBox MB_OKCANCEL|MB_ICONEXCLAMATION "OBS Studio $OBS_VERSION cannot load this plugin. Installing it replaces the previous version of Beam and requires OBS Studio 33.0 or newer. Continue?" /SD IDCANCEL IDOK +2
+			MessageBox MB_OKCANCEL|MB_ICONEXCLAMATION "OBS Studio $OBS_VERSION cannot load this plugin. Installing it replaces the previous version of ${APPNAME} and requires OBS Studio 33.0 or newer. Continue?" /SD IDCANCEL IDOK +2
 			Abort
 		${EndIf}
 	${EndIf}
@@ -157,7 +146,7 @@ Section "${APPDISPLAYNAME}" Section1
 	Pop $R1
 	Pop $R2
 	${If} $R1 == 1
-		MessageBox MB_OK|MB_ICONSTOP "Please close OBS Studio before installing or updating Beam." /SD IDOK
+		MessageBox MB_OK|MB_ICONSTOP "Please close OBS Studio before installing or updating ${APPNAME}." /SD IDOK
 		Abort
 	${EndIf}
 
@@ -169,7 +158,7 @@ Section "${APPDISPLAYNAME}" Section1
 
 	; BEGIN OBS_LEGACY_PATHS
 	; Run after extraction but before replacing the previous InstallDir registry value.
-	; Older Beam installers recorded the OBS root, which may no longer be the current one.
+	; Older installers recorded the OBS root, which may no longer be the current one.
 	ReadRegStr $LEGACY_ROOT HKLM "Software\${APPNAME}" "InstallDir"
 	${If} $LEGACY_ROOT != $INSTDIR
 		Call CleanLegacyFiles

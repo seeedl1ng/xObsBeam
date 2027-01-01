@@ -1,4 +1,4 @@
-﻿// SPDX-FileCopyrightText: © 2023-2024 YorVeX, https://github.com/YorVeX
+﻿// SPDX-FileCopyrightText: © 2023-2026 YorVeX, https://github.com/YorVeX
 // SPDX-License-Identifier: MIT
 
 using System.Collections.Concurrent;
@@ -404,7 +404,7 @@ public class BeamSenderProperties
         ObsProperties.obs_property_set_long_description(compressionShowOnlyRecommendedProperty, (sbyte*)propertyCompressionShowOnlyRecommendedText);
         ObsProperties.obs_property_set_modified_callback(compressionShowOnlyRecommendedProperty, &CompressionSettingChangedEventHandler);
         // compression help button
-#if OBS32
+        #if OBS32
         var compressionHelpProperty = ObsProperties.obs_properties_add_button(compressionGroup, (sbyte*)propertyCompressionHelpId, (sbyte*)propertyCompressionHelpCaption, null);
 #else
         var compressionHelpProperty = ObsProperties.obs_properties_add_button2(compressionGroup, (sbyte*)propertyCompressionHelpId, (sbyte*)propertyCompressionHelpCaption, null, null);
@@ -432,7 +432,7 @@ public class BeamSenderProperties
           ObsProperties.obs_property_set_enabled(compressionJpegGroupProperty, Convert.ToByte(false));
           var compressionJpegLibraryMissingWarningProperty = ObsProperties.obs_properties_add_text(compressionGroup, (sbyte*)propertyCompressionJpegLibraryMissingWarningId, (sbyte*)propertyCompressionJpegLibraryMissingWarningText, obs_text_type.OBS_TEXT_INFO);
           ObsProperties.obs_property_text_set_info_type(compressionJpegLibraryMissingWarningProperty, obs_text_info_type.OBS_TEXT_INFO_WARNING);
-#if OBS32
+          #if OBS32
           var compressionJpegLibraryMissingHelpProperty = ObsProperties.obs_properties_add_button(compressionGroup, (sbyte*)propertyCompressionJpegLibraryMissingHelpId, (sbyte*)propertyCompressionJpegLibraryMissingHelpCaption, null);
 #else
           var compressionJpegLibraryMissingHelpProperty = ObsProperties.obs_properties_add_button2(compressionGroup, (sbyte*)propertyCompressionJpegLibraryMissingHelpId, (sbyte*)propertyCompressionJpegLibraryMissingHelpCaption, null, null);

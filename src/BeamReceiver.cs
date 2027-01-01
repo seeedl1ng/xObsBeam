@@ -1,4 +1,4 @@
-﻿// SPDX-FileCopyrightText: © 2023-2024 YorVeX, https://github.com/YorVeX
+// SPDX-FileCopyrightText: © 2023-2026 YorVeX, https://github.com/YorVeX
 // SPDX-License-Identifier: MIT
 
 using System.Buffers;
@@ -25,8 +25,10 @@ public class BeamReceiver(bool isRelay = false)
   string _targetHostname = "";
   int _targetPort = -1;
   string _pipeName = "";
-  bool _isConnecting;
-  bool _disconnectRequested;
+  readonly Lock _connectLock = new();
+  int _connectRequest;
+  Task _connectTask = Task.CompletedTask;
+  volatile bool _disconnectRequested;
   ulong _frameTimestampOffset;
   readonly ConcurrentQueue<ulong> _lastRenderedFrameTimestamps = new();
   unsafe void* _turboJpegDecompress = null;
@@ -76,39 +78,75 @@ public class BeamReceiver(bool isRelay = false)
   public int FrameBufferTimeMs { get; set; }
   public bool FrameBufferFixedDelay { get; set; }
 
-  public void Connect(IPAddress bindAddress, string hostname, int port, PeerDiscovery.Peer currentPeer = default)
+  private Task QueueConnect(Func<Task> connect)
   {
-    Task.Run(() => ConnectAsync(bindAddress, hostname, port, currentPeer));
+    lock (_connectLock)
+    {
+      if (IsConnected || (!_connectTask.IsCompleted && !_disconnectRequested))
+        return Task.CompletedTask;
+
+      var request = ++_connectRequest;
+      var previous = _connectTask;
+      return Task.Run(async () =>
+      {
+        // A cancelled attempt owns the transport fields until it exits.
+        await previous.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        Task attempt;
+        lock (_connectLock)
+        {
+          if (request != _connectRequest || IsConnected)
+            return;
+          _disconnectRequested = false;
+          if (!_cancellationSource.TryReset())
+          {
+            _cancellationSource.Dispose();
+            _cancellationSource = new CancellationTokenSource();
+          }
+          attempt = connect();
+          _connectTask = attempt;
+        }
+        await attempt;
+      });
+    }
   }
 
-  public async Task ConnectAsync(IPAddress bindAddress, string hostname, int port, PeerDiscovery.Peer currentPeer = default)
+  public void Connect(IPAddress bindAddress, string hostname, int port, PeerDiscovery.Peer currentPeer = default, IPAddress? discoveryAddress = null)
   {
-    if (_isConnecting || IsConnected)
-      return;
+    _ = ConnectAsync(bindAddress, hostname, port, currentPeer, discoveryAddress);
+  }
 
-    _isConnecting = true;
-    _disconnectRequested = false;
+  public Task ConnectAsync(IPAddress bindAddress, string hostname, int port, PeerDiscovery.Peer currentPeer = default, IPAddress? discoveryAddress = null)
+  {
+    return QueueConnect(() => ConnectCoreAsync(bindAddress, hostname, port, currentPeer, discoveryAddress));
+  }
+
+  private async Task ConnectCoreAsync(IPAddress bindAddress, string hostname, int port, PeerDiscovery.Peer currentPeer, IPAddress? discoveryAddress)
+  {
     _targetHostname = hostname;
     _targetPort = port;
 
     while ((_targetHostname != "") && !_disconnectRequested)
     {
-      if (!_cancellationSource.TryReset())
-      {
-        _cancellationSource.Dispose();
-        _cancellationSource = new CancellationTokenSource();
-      }
-      if (_disconnectRequested)
-        break;
-
       // do peer discovery if discovery information is available
       if (!currentPeer.IsEmpty)
       {
-        var discoveredPeers = PeerDiscovery.Discover(currentPeer);
-        if (discoveredPeers.Count > 0)
+        var token = _cancellationSource.Token;
+        try
         {
-          _targetHostname = discoveredPeers[0].IP;
-          _targetPort = discoveredPeers[0].Port;
+          var peer = await PeerDiscovery.ResolveAsync(currentPeer, discoveryAddress, token);
+          if (token.IsCancellationRequested || _disconnectRequested)
+            break;
+          if (!peer.IsEmpty)
+          {
+            _targetHostname = peer.IP;
+            _targetPort = peer.Port;
+            currentPeer = peer;
+          }
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { break; }
+        catch (Exception ex)
+        {
+          Module.Log($"Peer lookup for {currentPeer.Identifier} failed: {ex.Message}", ObsLogLevel.Warning);
         }
       }
 
@@ -145,34 +183,34 @@ public class BeamReceiver(bool isRelay = false)
         }
         continue; // auto-reconnect mechanism, keep on retrying
       }
-      IsConnected = true;
-      _processDataLoopTask = ProcessDataLoopAsync(socket, null, _cancellationSource.Token);
+      lock (_connectLock)
+      {
+        if (_disconnectRequested)
+        {
+          socket.Close();
+          break;
+        }
+        IsConnected = true;
+        _processDataLoopTask = ProcessDataLoopAsync(socket, null, _cancellationSource.Token);
+      }
       break;
     }
-    _isConnecting = false;
   }
   public void Connect(string pipeName)
   {
-    Task.Run(() => ConnectAsync(pipeName));
+    _ = ConnectAsync(pipeName);
   }
 
-  public async Task ConnectAsync(string pipeName)
+  public Task ConnectAsync(string pipeName)
   {
-    if (_isConnecting || IsConnected)
-      return;
+    return QueueConnect(() => ConnectCoreAsync(pipeName));
+  }
 
-    _isConnecting = true;
-    _disconnectRequested = false;
+  private async Task ConnectCoreAsync(string pipeName)
+  {
     _pipeName = pipeName;
     while ((_pipeName != "") && !_disconnectRequested)
     {
-      if (!_cancellationSource.TryReset())
-      {
-        _cancellationSource.Dispose();
-        _cancellationSource = new CancellationTokenSource();
-      }
-      if (_disconnectRequested)
-        break;
       var pipeStream = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut, System.IO.Pipes.PipeOptions.Asynchronous);
       string pipeNameForLog = pipeName; // capture locally to avoid race with Disconnect() clearing _pipeName
       try
@@ -228,29 +266,37 @@ public class BeamReceiver(bool isRelay = false)
         }
         continue; // auto-reconnect mechanism, keep on retrying
       }
-      IsConnected = true;
-      _processDataLoopTask = ProcessDataLoopAsync(null, pipeStream, _cancellationSource.Token);
+      lock (_connectLock)
+      {
+        if (_disconnectRequested)
+        {
+          pipeStream.Close();
+          break;
+        }
+        IsConnected = true;
+        _processDataLoopTask = ProcessDataLoopAsync(null, pipeStream, _cancellationSource.Token);
+      }
       break;
     }
-    _isConnecting = false;
   }
 
   public void Disconnect()
   {
     Module.Log("BeamReceiver Disconnect() called", ObsLogLevel.Debug);
-    _disconnectRequested = true;
-    _targetHostname = "";
-    _targetPort = -1;
-    _pipeName = "";
-
-    // cancel the processing loop
     try
     {
-      if (!_cancellationSource.IsCancellationRequested)
+      Task loop;
+      lock (_connectLock)
       {
+        ++_connectRequest;
+        _disconnectRequested = true;
+        _targetHostname = "";
+        _targetPort = -1;
+        _pipeName = "";
         _cancellationSource.Cancel();
-        _processDataLoopTask.Wait();
+        loop = _processDataLoopTask;
       }
+      loop.Wait();
     }
     catch (Exception ex)
     {
@@ -279,10 +325,11 @@ public class BeamReceiver(bool isRelay = false)
       AudioFrameReceived(this, frame);
   }
 
-  public event EventHandler<EventArgs>? Disconnected;
-  void OnDisconnected()
+  internal int ConnectionVersion;
+  public event Action<int>? Disconnected;
+  void OnDisconnected(int version)
   {
-    Task.Run(() => Disconnected?.Invoke(this, EventArgs.Empty));
+    Task.Run(() => Disconnected?.Invoke(version));
   }
 
   #region unsafe helper functions
@@ -943,7 +990,8 @@ ConsumeVideoPayload:
     TurboJpegDecompressDestroy();
     QoirDecompressDestroy();
     stream?.Close();
+    var version = Volatile.Read(ref ConnectionVersion);
     IsConnected = false;
-    OnDisconnected();
+    OnDisconnected(version);
   }
 }

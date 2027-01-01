@@ -1,65 +1,33 @@
 #!/bin/bash
-# Test deployment script for macOS - copies built plugin to OBS plugins folder
-# Deploys the single-architecture build for the current machine plus the bundled
-# native libraries (libQoirLib.dylib, libdensity.dylib). libjpeg-turbo (turbojpeg)
-# is expected to be available via Homebrew on this machine.
-
+# Deploy the local architecture as an OBS plugin bundle, just like the release.
 set -euo pipefail
-
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 SRC_DIR="$(dirname "$SCRIPT_DIR")"
-PROJECT_ROOT="$(dirname "$SRC_DIR")"
 source "$SCRIPT_DIR/native-codecs.sh"
+macos_project
 
-echo "=== Deploying xObsBeam to OBS plugins folder for testing ==="
+arch=$(uname -m)
+case "$arch" in
+  arm64) rid=osx-arm64 ;;
+  x86_64) rid=osx-x64 ;;
+  *) echo "Unsupported architecture: $arch" >&2; exit 1 ;;
+esac
+build_dir="$SRC_DIR/publish/$rid"
+validate_macos_binary "$build_dir/$PLUGIN_NAME.dylib" "$arch" "$MACOS_PLUGIN_MIN_VERSION"
 
-# Detect architecture
-ARCH=$(uname -m)
-if [ "$ARCH" = "arm64" ]; then
-    RID=osx-arm64
-    BUILD_DIR="$SRC_DIR/publish/$RID"
-    echo "Detected Apple Silicon (ARM64)"
-elif [ "$ARCH" = "x86_64" ]; then
-    RID=osx-x64
-    BUILD_DIR="$SRC_DIR/publish/$RID"
-    echo "Detected Intel (x64)"
-else
-    echo "Unknown architecture: $ARCH"
-    exit 1
-fi
+# Prepare everything before replacing the previous test installation.
+plugins="$HOME/Library/Application Support/obs-studio/plugins"
+mkdir -p "$plugins"
+stage=$(mktemp -d "$plugins/.$PLUGIN_NAME.XXXXXXXX")
+trap 'rm -rf "$stage"' EXIT
+mkdir -p "$stage/Contents/MacOS" "$stage/Contents/Resources/locale"
+cp "$build_dir/$PLUGIN_NAME.dylib" "$stage/Contents/MacOS/$PLUGIN_NAME"
+copy_native_codecs "$rid" "$stage/Contents/MacOS" "$build_dir"
+test -s "$SRC_DIR/locale/en-US.ini"
+cp "$SRC_DIR/locale/"*.ini "$stage/Contents/Resources/locale/"
+write_plugin_plist "$stage/Contents/Info.plist"
 
-if [ ! -f "$BUILD_DIR/xObsBeam.dylib" ]; then
-    echo "Error: Built plugin not found at $BUILD_DIR/xObsBeam.dylib"
-    echo "Please run the build task first (build-osx-arm64.sh or build-osx-x64.sh)!"
-    exit 1
-fi
-
-# OBS plugins directory
-OBS_PLUGINS_DIR="$HOME/Library/Application Support/obs-studio/plugins"
-
-echo "Removing any leftover xObsBeam.plugin directory from previous runs..."
-rm -rf "$OBS_PLUGINS_DIR/xObsBeam.plugin"
-
-echo "Creating plugin data directory structure..."
-mkdir -p "$OBS_PLUGINS_DIR/xObsBeam.plugin/Contents/MacOS"
-mkdir -p "$OBS_PLUGINS_DIR/xObsBeam.plugin/Contents/Resources/locale"
-
-echo "Copying plugin binary as xObsBeam.plugin..."
-cp "$BUILD_DIR/xObsBeam.dylib" "$OBS_PLUGINS_DIR/xObsBeam.plugin/Contents/MacOS/xObsBeam"
-
-# Copy the bundled native libraries next to the plugin binary
-echo "Copying bundled native libraries (libQoirLib.dylib, libdensity.dylib)..."
-copy_native_codecs "$RID" "$OBS_PLUGINS_DIR/xObsBeam.plugin/Contents/MacOS" "$BUILD_DIR"
-
-# Copy locale files
-echo "Copying locale files..."
-cp "$SRC_DIR/locale/"*.ini "$OBS_PLUGINS_DIR/xObsBeam.plugin/Contents/Resources/locale/"
-
-echo ""
-echo "=== Deployment complete! ==="
-echo "Plugin installed at: $OBS_PLUGINS_DIR/xObsBeam.plugin"
-echo ""
-echo "Note: libjpeg-turbo (turbojpeg) is NOT bundled. For JPEG compression install it via Homebrew:"
-echo "  brew install libjpeg-turbo"
-echo ""
-echo "Restart OBS Studio to load the plugin."
+rm -rf "$plugins/$PLUGIN_NAME.plugin"
+mv "$stage" "$plugins/$PLUGIN_NAME.plugin"
+echo "Installed $plugins/$PLUGIN_NAME.plugin. Restart OBS Studio to load it."
+echo "For JPEG compression, install libjpeg-turbo via Homebrew."

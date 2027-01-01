@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: © 2023-2024 YorVeX, https://github.com/YorVeX
+// SPDX-FileCopyrightText: © 2023-2026 YorVeX, https://github.com/YorVeX
 // SPDX-License-Identifier: MIT
 
 using System.Buffers;
@@ -24,7 +24,6 @@ public class BeamSender(Beam.SenderTypes senderType)
   readonly ConcurrentDictionary<string, BeamSenderClient> _clients = new();
   readonly ConcurrentDictionary<string, NamedPipeServerStream> _pipeServers = new();
 
-  TcpListener _listener = new(IPAddress.Loopback, DefaultPort);
   string _pipeName = "";
   CancellationTokenSource _listenCancellationSource = new();
   ArrayPool<byte>? _videoDataPool;
@@ -52,7 +51,6 @@ public class BeamSender(Beam.SenderTypes senderType)
   DENSITY_ALGORITHM _densityAlgorithm;
   bool _compressionThreadingSync = true;
   unsafe qoir_encode_options_struct* _qoirEncodeOptions = null;
-  readonly PeerDiscovery _discoveryServer = new();
 
   public unsafe bool SetVideoParameters(BeamSenderProperties properties, video_format format, video_format conversionVideoFormat, uint width, uint height, uint fps_num, uint fps_den, byte full_range, float* color_matrix, float* color_range_min, float* color_range_max, uint* linesize, video_data._data_e__FixedBuffer data)
   {
@@ -273,13 +271,14 @@ public class BeamSender(Beam.SenderTypes senderType)
     if ((_senderType is Beam.SenderTypes.Output or Beam.SenderTypes.FilterAudioVideo or Beam.SenderTypes.FilterAudio) && (_audioPlanes == 0))
       throw new InvalidOperationException("Audio data size is unknown. Call SetAudioParameters() before calling Start().");
 
+    TcpListener? listener = null;
     int failCount = 0;
     while (failCount < 10)
     {
       try
       {
-        _listener = new TcpListener(localAddr, port);
-        _listener.Start();
+        listener = new TcpListener(localAddr, port);
+        listener.Start();
       }
       catch (SocketException)
       {
@@ -295,34 +294,15 @@ public class BeamSender(Beam.SenderTypes senderType)
           return;
         }
       }
-      try
-      {
-        _discoveryServer.StartServer(localAddr, port, _senderType, identifier);
-        break; // if we got here without exception the port is good
-      }
-      catch (SocketException)
-      {
-        try { _listener.Stop(); } catch { } // listening on the TCP port worked if we got here, so try to stop it again to try the next port
-        _discoveryServer.StopServer();
-        if (automaticPort)
-        {
-          failCount++;
-          Module.Log($"Failed to start UDP listener for {identifier} on {localAddr}:{port}, attempt {failCount} of 10.", ObsLogLevel.Debug);
-          continue;
-        }
-        else
-        {
-          Module.Log($"Failed to start UDP listener for {identifier} on {localAddr}:{port}, try configuring a different port or use a different interface.", ObsLogLevel.Error);
-          return;
-        }
-      }
+      break;
     }
-    if (failCount >= 10)
+    if (failCount >= 10 || listener == null)
     {
       Module.Log($"Failed to start listener for {identifier} on {localAddr}:{port}, try configuring a static port or use a different interface.", ObsLogLevel.Error);
       return;
     }
 
+    port = ((IPEndPoint)listener.LocalEndpoint).Port;
     Module.Log($"Listening on {localAddr}:{port}.", ObsLogLevel.Info);
 
     if (!_listenCancellationSource.TryReset())
@@ -331,18 +311,22 @@ public class BeamSender(Beam.SenderTypes senderType)
       _listenCancellationSource = new CancellationTokenSource();
     }
 
-    while (!_listenCancellationSource.Token.IsCancellationRequested)
+    var token = _listenCancellationSource.Token;
+    var discovery = new PeerDiscovery();
+    discovery.StartServer(localAddr, port, _senderType, identifier);
+    using var registration = token.Register(discovery.StopServer);
+    while (!token.IsCancellationRequested)
     {
       try
       {
         Module.Log($"Waiting for new connections on {localAddr}:{port}.", ObsLogLevel.Debug);
-        var clientSocket = await _listener.AcceptSocketAsync(_listenCancellationSource.Token);
-        if (_listenCancellationSource.Token.IsCancellationRequested)
+        var clientSocket = await listener.AcceptSocketAsync(token);
+        if (token.IsCancellationRequested)
           break;
         if ((clientSocket != null) && (clientSocket.RemoteEndPoint != null))
         {
           string clientId = clientSocket.RemoteEndPoint.ToString()!;
-          Module.Log($"Socket client {clientId} accepted. Pending: {_listener.Pending()}, Data available: {clientSocket.Available}, Blocking: {clientSocket.Blocking}, Connected: {clientSocket.Connected}, DontFragment: {clientSocket.DontFragment}, Dual: {clientSocket.DualMode}, Broadcast: {clientSocket.EnableBroadcast}, Excl: {clientSocket.ExclusiveAddressUse}, Bound: {clientSocket.IsBound}, Linger: {clientSocket.LingerState!}, NoDelay: {clientSocket.NoDelay}, RecvBuff: {clientSocket.ReceiveBufferSize}, SendBuff: {clientSocket.SendBufferSize}, TTL: {clientSocket.Ttl}", ObsLogLevel.Debug);
+          Module.Log($"Socket client {clientId} accepted. Pending: {listener.Pending()}, Data available: {clientSocket.Available}, Blocking: {clientSocket.Blocking}, Connected: {clientSocket.Connected}, DontFragment: {clientSocket.DontFragment}, Dual: {clientSocket.DualMode}, Broadcast: {clientSocket.EnableBroadcast}, Excl: {clientSocket.ExclusiveAddressUse}, Bound: {clientSocket.IsBound}, Linger: {clientSocket.LingerState!}, NoDelay: {clientSocket.NoDelay}, RecvBuff: {clientSocket.ReceiveBufferSize}, SendBuff: {clientSocket.SendBufferSize}, TTL: {clientSocket.Ttl}", ObsLogLevel.Debug);
           var client = new BeamSenderClient(clientId, clientSocket, _videoHeader, _audioHeader);
           client.Disconnected += ClientDisconnectedEventHandler;
           client.Start();
@@ -362,7 +346,8 @@ public class BeamSender(Beam.SenderTypes senderType)
         break;
       }
     }
-    _listener.Stop();
+    discovery.StopServer();
+    listener.Stop();
     Module.Log($"Listener stopped.", ObsLogLevel.Info);
   }
 
@@ -376,7 +361,6 @@ public class BeamSender(Beam.SenderTypes senderType)
     _pipeName = pipeName;
 
     var pipeStream = new NamedPipeServerStream(_pipeName, PipeDirection.InOut, 10, PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
-    _discoveryServer.StartServer(_senderType, identifier);
 
     Module.Log($"Listening on {_pipeName}.", ObsLogLevel.Info);
 
@@ -386,14 +370,18 @@ public class BeamSender(Beam.SenderTypes senderType)
       _listenCancellationSource = new CancellationTokenSource();
     }
 
-    while (!_listenCancellationSource.Token.IsCancellationRequested)
+    var token = _listenCancellationSource.Token;
+    var discovery = new PeerDiscovery();
+    discovery.StartServer(_senderType, identifier);
+    using var registration = token.Register(discovery.StopServer);
+    while (!token.IsCancellationRequested)
     {
       try
       {
         Module.Log($"Waiting for new connections on {_pipeName}.", ObsLogLevel.Debug);
-        await pipeStream.WaitForConnectionAsync(_listenCancellationSource.Token);
+        await pipeStream.WaitForConnectionAsync(token);
 
-        if (_listenCancellationSource.Token.IsCancellationRequested)
+        if (token.IsCancellationRequested)
           break;
 
         // generate GUID for the client
@@ -421,6 +409,7 @@ public class BeamSender(Beam.SenderTypes senderType)
         break;
       }
     }
+    discovery.StopServer();
     pipeStream.Close();
     pipeStream.Dispose();
     Module.Log($"Listener stopped.", ObsLogLevel.Info);
@@ -435,7 +424,6 @@ public class BeamSender(Beam.SenderTypes senderType)
       foreach (var client in _clients.Values)
         client.Disconnect(); // this will block for up to 1000 ms per client to try and get a clean disconnect
       _audioPlanes = 0;
-      _discoveryServer.StopServer();
 
       Module.Log($"Stopped BeamSender.", ObsLogLevel.Debug);
     }
