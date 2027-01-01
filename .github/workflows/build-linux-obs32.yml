@@ -1,0 +1,92 @@
+name: Build xObsBeam (Linux OBS 32.x)
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-linux-obs32-x64:
+    name: Linux x64 / OBS 32.x (glibc 2.35)
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install NativeAOT prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes clang build-essential zlib1g-dev
+
+      - name: Install .NET 11 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 11.0.x
+
+      - name: Publish OBS 32-compatible plugin
+        run: |
+          dotnet --info
+          dotnet publish src/xObsBeam.csproj \
+            --configuration Release \
+            --output "$GITHUB_WORKSPACE/artifacts/publish/linux-x64-obs32" \
+            --runtime linux-x64 \
+            /p:ObsApiLevel=32 \
+            /p:NativeLib=Shared \
+            /p:SelfContained=true
+
+      - name: Validate and package legacy OBS plugin layout
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          publish_dir="$GITHUB_WORKSPACE/artifacts/publish/linux-x64-obs32"
+          plugin_file="$publish_dir/xObsBeam.so"
+
+          if [[ ! -f "$plugin_file" ]]; then
+            echo "xObsBeam.so was not produced."
+            echo "Publish directory contents:"
+            find "$publish_dir" -maxdepth 2 -type f -print
+            exit 1
+          fi
+
+          test -f "$publish_dir/libQoirLib.so"
+          test -f "$publish_dir/libdensity.so"
+          test -f src/locale/en-US.ini
+
+          echo "Plugin:"
+          file "$plugin_file"
+          ldd "$plugin_file"
+
+          release_root="$GITHUB_WORKSPACE/artifacts/release-linux-obs32"
+          plugin_dir="$release_root/usr/lib/x86_64-linux-gnu/obs-plugins"
+          locale_dir="$release_root/usr/share/obs/obs-plugins/xObsBeam/locale"
+
+          mkdir -p "$plugin_dir" "$locale_dir"
+          cp "$plugin_file" "$plugin_dir/"
+          cp "$publish_dir/libQoirLib.so" "$plugin_dir/"
+          cp "$publish_dir/libdensity.so" "$plugin_dir/"
+          cp -a src/locale/. "$locale_dir/"
+
+          archive="$GITHUB_WORKSPACE/artifacts/xObsBeam-linux-x64-obs32-glibc-2.35.tar.xz"
+          tar -cJf "$archive" -C "$release_root" .
+          sha256sum "$archive"
+          ls -lh "$archive"
+
+          echo "Archive layout:"
+          tar -tJf "$archive"
+
+      - name: Upload Linux OBS 32.x plugin archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: xObsBeam-linux-x64-obs32-glibc-2.35
+          path: artifacts/xObsBeam-linux-x64-obs32-glibc-2.35.tar.xz
+          if-no-files-found: error
+          retention-days: 14
